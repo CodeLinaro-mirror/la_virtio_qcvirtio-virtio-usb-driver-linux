@@ -23,6 +23,7 @@
 #define VIRTIO_USB_VQ_OTG_MAX 2
 
 struct virtio_usb_port {
+	struct virtio_usb *vusb;
 	bool is_otg;
 	/*! Role (VIRTIO_USB_ROLE_[HOST|DEVICE]) */
 	unsigned int role;
@@ -49,8 +50,9 @@ struct virtio_usb {
 	struct virtio_usb_queue **vqueues;
 	struct virtio_usb_hc *vhcd;
 	struct virtio_usb_port *vports;
-	unsigned int nports;
+	u32 nports;
 	u32 nvqs;
+	bool started;
 	bool host_role;
 	bool device_role;
 	bool switch_role;

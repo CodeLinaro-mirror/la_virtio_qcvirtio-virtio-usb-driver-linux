@@ -36,12 +36,19 @@
 		.dir_out = !!((_dir) & VIRTIO_USB_EP_CAPS_DIR_OUT),            \
 	}
 
+enum vep_state { EP_DISABLED, EP_ENABLING, EP_ENABLED, EP_HALTED };
+
 /**
  * struct virtio_usb_ep - virtio usb device endpoint
  * @ep: usb ep
  * @vusb: VirtIO usb device
  * @setup: setup packet for control endpoint
  * @req_queue: list of usb requests submitted to ep awaiting response
+ * @pend_queue: list of usb requests waiting for submit while EP is ENABLING
+ * @state: endpoint state (necessary to support split-phase async processing)
+ * @enable_work:  workstruct for the async ep_enable()
+ * @disable_work:  workstruct for the async ep_disable()
+ * @last_err: error code if async processeing brings us to HALTED state
  * @ep_id: Id of the endpoint
  * @name: Endpoint name
  */
@@ -50,6 +57,11 @@ struct virtio_usb_ep {
 	struct virtio_usb_dc *vudc;
 	struct usb_ctrlrequest setup;
 	struct list_head req_queue;
+	struct list_head pend_queue;
+	enum vep_state state;
+	struct work_struct enable_work;
+	struct work_struct disable_work;
+	int last_err;
 	u16 ep_id;
 	char name[16];
 };
@@ -79,6 +91,15 @@ struct virtio_usb_dc {
 	unsigned registered : 1;
 	unsigned pullup : 1;
 	spinlock_t lock;
+	/* Workqueue for EP enable/disable/cancel commands */
+	struct workqueue_struct *ep_cmd_wq;
+	struct workqueue_struct *dc_cmd_wq;
+	struct work_struct dc_cmd_work;
+	struct mutex dc_cmd_work_lock;
+	atomic_t pending_self_pwr;
+	atomic_t pending_vbus_ma;
+	unsigned int cur_vbus_ma;
+	bool cur_self_pwr;
 };
 
 extern struct virtio_usb_queue dev_vqueues[VIRTIO_USB_VQ_DEV_MAX];

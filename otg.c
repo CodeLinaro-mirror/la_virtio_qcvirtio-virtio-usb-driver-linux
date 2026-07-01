@@ -10,161 +10,69 @@
 #include "otg.h"
 #include "vq_common.h"
 
-#define grp_name_prefix "port_otg_"
+// for usb_role enum from include/linux/usb/role.h
+const char *role_switch_role_names[] = { "USB_ROLE_NONE", "USB_ROLE_HOST",
+					 "USB_ROLE_DEVICE" };
 
-struct port_device_attribute {
-	struct device_attribute dev_attr;
-	int port_id;
-};
-
-static ssize_t state_show(struct device *dev, struct device_attribute *attr,
-			  char *buf)
+static int vusb_set_role_cb(struct usb_role_switch *sw, enum usb_role role)
 {
-	char *next;
-	unsigned int size, t;
-	struct virtio_usb *vusb = dev_to_virtio(dev)->priv;
-	struct virtio_usb_port *port;
-	struct port_device_attribute *port_attr =
-		container_of(attr, struct port_device_attribute, dev_attr);
+	struct virtio_usb_port *vport = usb_role_switch_get_drvdata(sw);
 
-	port = &vusb->vports[port_attr->port_id];
-	next = buf;
-	size = PAGE_SIZE;
-	t = scnprintf(next, size, "%s\n",
-		      (port->role == VIRTIO_USB_ROLE_HOST) ? "host" : "device");
-	size -= t;
-	next += t;
+	pr_info("%s set_role to %s\n", __func__, role_switch_role_names[role]);
+	mutex_lock(&vport->otg->lock);
 
-	return PAGE_SIZE - size;
-}
-
-static ssize_t bus_req_show(struct device *dev, struct device_attribute *attr,
-			    char *buf)
-{
-	char *next;
-	unsigned int size, t;
-	struct virtio_usb *vusb = dev_to_virtio(dev)->priv;
-	struct virtio_usb_port *port;
-	struct port_device_attribute *port_attr =
-		container_of(attr, struct port_device_attribute, dev_attr);
-
-	pr_info("%s [%d]\n", __func__, port_attr->port_id);
-
-	port = &vusb->vports[port_attr->port_id];
-	next = buf;
-	size = PAGE_SIZE;
-	t = scnprintf(next, size, "%d\n", port->otg->bus_req);
-	size -= t;
-	next += t;
-
-	return PAGE_SIZE - size;
-}
-
-static ssize_t bus_req_store(struct device *dev, struct device_attribute *attr,
-			     const char *buf, size_t count)
-{
-	struct virtio_usb *vusb = dev_to_virtio(dev)->priv;
-	struct virtio_usb_port *port;
-	int port_id = 0;
-	struct port_device_attribute *port_attr =
-		container_of(attr, struct port_device_attribute, dev_attr);
-
-	if (count > 2)
-		return -EINVAL;
-
-	port = &vusb->vports[port_attr->port_id];
-	pr_info("%s set bus_req to %d for port %d\n", __func__,
-		buf[0] == '0' ? 0 : 1, port_id);
-	mutex_lock(&port->otg->lock);
-	if (buf[0] == '0') {
-		port->otg->bus_req = 0;
-		pr_warn("%s we are in host mode, do nothing\n", __func__);
-		if (port->otg->bus_drop) {
-			pr_warn("%s bus_drop is TRUE, bus_req can't be set\n",
-				__func__);
-		}
-	} else {
-		port->otg->bus_req = 1;
-		if (port->role == VIRTIO_USB_ROLE_DEVICE) {
-			pr_warn("%s we are in peripheral mode, switch role\n",
-				__func__);
-			schedule_work(&vusb->otg->set_role_work);
-		}
+	if (role == USB_ROLE_HOST && vport->role == VIRTIO_USB_ROLE_DEVICE) {
+		pr_warn("%s we are in device role, switch to host\n", __func__);
+		schedule_work(&vport->vusb->otg->set_role_work);
 	}
-	mutex_unlock(&port->otg->lock);
-	return count;
+	mutex_unlock(&vport->otg->lock);
+	return 0;
 }
 
-static ssize_t bus_drop_show(struct device *dev, struct device_attribute *attr,
-			     char *buf)
+static enum usb_role vusb_get_role_cb(struct usb_role_switch *sw)
 {
-	char *next;
-	unsigned int size, t;
-	struct virtio_usb *vusb = dev_to_virtio(dev)->priv;
-	struct virtio_usb_port *port;
-	struct port_device_attribute *port_attr =
-		container_of(attr, struct port_device_attribute, dev_attr);
+	struct virtio_usb_port *vport = usb_role_switch_get_drvdata(sw);
 
-	pr_info("%s [%d]\n", __func__, port_attr->port_id);
-
-	port = &vusb->vports[port_attr->port_id];
-	next = buf;
-	size = PAGE_SIZE;
-	t = scnprintf(next, size, "%d\n", port->otg->bus_drop);
-	size -= t;
-	next += t;
-
-	return PAGE_SIZE - size;
-}
-
-static ssize_t bus_drop_store(struct device *dev, struct device_attribute *attr,
-			      const char *buf, size_t count)
-{
-	struct virtio_usb *vusb = dev_to_virtio(dev)->priv;
-	struct virtio_usb_port *port;
-	struct port_device_attribute *port_attr =
-		container_of(attr, struct port_device_attribute, dev_attr);
-
-	if (count > 2)
-		return -EINVAL;
-
-	port = &vusb->vports[port_attr->port_id];
-	mutex_lock(&port->otg->lock);
-	if (buf[0] == '0') {
-		port->otg->bus_drop = 0;
-	} else if (buf[0] == '1') {
-		port->otg->bus_drop = 1;
-		port->otg->bus_req = 0;
+	switch (vport->role) {
+	case VIRTIO_USB_ROLE_HOST:
+		return USB_ROLE_HOST;
+	case VIRTIO_USB_ROLE_DEVICE:
+		return USB_ROLE_DEVICE;
+	default:
+		return USB_ROLE_NONE;
 	}
-
-	schedule_work(&vusb->otg->set_role_work);
-	mutex_unlock(&port->otg->lock);
-
-	return count;
 }
 
 static void virtio_usb_otg_event_process(struct virtio_usb_event *event)
 {
 	struct virtio_usb *vusb = event->vusb;
 	struct virtio_usb_otg_event *evt = virtio_usb_event_buf(event);
-	int port_id = le32_to_cpu(evt->port), new_role;
+	int port_id = le32_to_cpu(evt->port);
+	struct virtio_usb_port *vport = &vusb->vports[port_id];
+	u32 status, role, supported_role;
 
-	switch (le32_to_cpu(evt->code)) {
-	case VIRTIO_USB_EVT_OTG_CHANGE_ROLE:
-		pr_info("%s VIRTIO_USB_EVT_OTG_CHANGE_ROLE\n", __func__);
-		break;
-	default:
+	if (le32_to_cpu(evt->code) != VIRTIO_USB_EVT_OTG_CHANGE_ROLE) {
 		pr_err("%s wrong event code %d\n", __func__,
 		       le32_to_cpu(evt->code));
 		return;
 	}
 
-	pr_info("%s old_role %d\n", __func__, vusb->vports[port_id].role);
-	new_role = otg_get_role(vusb, le32_to_cpu(evt->port));
-	if (new_role < 0)
-		pr_err("OTG current device role getting failed\n");
-	vusb->vports[port_id].role = new_role;
-	pr_info("%s new_role %d\n", __func__, new_role);
+	pr_info("%s VIRTIO_USB_EVT_OTG_CHANGE_ROLE curr_role %s\n", __func__,
+		vport->role == VIRTIO_USB_ROLE_DEVICE ?
+			"VIRTIO_USB_ROLE_DEVICE" :
+			"VIRTIO_USB_ROLE_HOST");
+
+	status = otg_get_role(vusb, port_id, &role, &supported_role);
+	if (status != VIRTIO_USB_S_OK) {
+		pr_err("%s otg_get_role status %d\n", __func__, status);
+		return;
+	}
+
+	vport->role = role;
+	vport->is_otg = supported_role & (1UL << VIRTIO_USB_F_SWITCH_ROLE);
+	pr_info("%s The new role (%s) is set\n", __func__,
+		role == VIRTIO_USB_ROLE_DEVICE ? "VIRTIO_USB_ROLE_DEVICE" :
+						 "VIRTIO_USB_ROLE_HOST");
 }
 
 /**
@@ -258,101 +166,63 @@ static int virtio_usb_otg_event_populate(struct virtio_usb *vusb)
 	return virtio_usb_events_populate(events);
 }
 
-static void vports_otg_deinit(struct virtio_usb *vusb)
+static void otg_vports_deinit(struct virtio_usb *vusb)
 {
-	struct attribute_group *sysfs_port;
-	struct device *dev = &vusb->vdev->dev;
-
-	for (int i = 0, j = 0; i < vusb->nports; ++i) {
-		if (!vusb->vports[i].is_otg)
+	for (int i = 0; i < vusb->nports; ++i) {
+		struct virtio_usb_port *vport = &vusb->vports[i];
+		if (!vport->is_otg)
 			continue;
 
-		sysfs_port = &vusb->otg->sysfs_ports[j++];
-		sysfs_remove_group(&dev->kobj, sysfs_port);
-		kfree(sysfs_port->name);
-		for (int j = 0; sysfs_port->attrs[j]; j++) {
-			struct port_device_attribute *port_attr = container_of(
-				(struct device_attribute *)sysfs_port->attrs[j],
-				struct port_device_attribute, dev_attr);
-
-			kfree(port_attr->dev_attr.attr.name);
-			kfree(port_attr);
-		}
+		usb_role_switch_unregister(vport->otg->sw);
+		vport->otg->sw = NULL;
+		kfree(vport->otg->sysfs_name);
+		vport->otg->sysfs_name = NULL;
 	}
 }
 
-static int port_otg_init(struct virtio_usb *vusb, int port_id, int grp_idx)
+static int otg_vport_init(struct virtio_usb *vusb, int port_id)
 {
 	struct device *dev = &vusb->vdev->dev;
-	struct virtio_usb_port *port = &vusb->vports[port_id];
-	struct port_device_attribute *a_state = NULL, *a_bus_req = NULL,
-				     *a_bus_drop = NULL;
-	struct attribute **attrs = NULL;
-	int rc = 0;
+	struct virtio_usb_port *vport = &vusb->vports[port_id];
+	struct virtio_usb_port_otg *vport_otg;
+	struct usb_role_switch_desc desc = { 0 };
 
-	port->otg = devm_kzalloc(dev, sizeof(*port->otg), GFP_KERNEL);
-	if (!port->otg)
+	vport_otg = devm_kzalloc(dev, sizeof(*vport_otg), GFP_KERNEL);
+	if (!vport_otg)
 		return -ENOMEM;
 
-	port->otg->vusb = vusb;
+	vport_otg->vusb = vusb;
+	vport_otg->sysfs_name = kasprintf(GFP_KERNEL, "port%u", port_id);
 
-	mutex_init(&port->otg->lock);
+	mutex_init(&vport_otg->lock);
 
-	a_state = kzalloc(sizeof(*a_state), GFP_KERNEL);
-	a_bus_req = kzalloc(sizeof(*a_bus_req), GFP_KERNEL);
-	a_bus_drop = kzalloc(sizeof(*a_bus_drop), GFP_KERNEL);
-	attrs = kcalloc(4, sizeof(*attrs), GFP_KERNEL);
-	if (!a_state || !a_bus_req || !a_bus_drop || !attrs) {
-		pr_err("%s ENOMEM %d\n", __func__, __LINE__);
-		rc = -ENOMEM;
-		goto error;
+	desc.name = vport_otg->sysfs_name;
+	desc.set = vusb_set_role_cb;
+	desc.get = vusb_get_role_cb;
+	desc.driver_data = vport;
+	desc.fwnode = NULL;
+	desc.allow_userspace_control = true;
+
+	vport_otg->sw = usb_role_switch_register(dev, &desc);
+	if (IS_ERR(vport_otg->sw)) {
+		int rc = PTR_ERR(vport_otg->sw);
+		dev_err(dev, "port%u: usb_role_switch_register() failed: %d\n",
+			port_id, rc);
+		vport_otg->sw = NULL;
+		kfree(vport_otg->sysfs_name);
+		vport_otg->sysfs_name = NULL;
+		return rc;
 	}
-	a_state->port_id = a_bus_req->port_id = a_bus_drop->port_id = port_id;
-	a_state->dev_attr.attr.name = kstrdup("state", GFP_KERNEL);
-	a_state->dev_attr.attr.mode = 0444;
-	a_state->dev_attr.show = state_show;
-	a_state->dev_attr.store = NULL;
 
-	a_bus_req->dev_attr.attr.name = kstrdup("bus_req", GFP_KERNEL);
-	a_bus_req->dev_attr.attr.mode = 0644;
-	a_bus_req->dev_attr.show = bus_req_show;
-	a_bus_req->dev_attr.store = bus_req_store;
-
-	a_bus_drop->dev_attr.attr.name = kstrdup("bus_drop", GFP_KERNEL);
-	a_bus_drop->dev_attr.attr.mode = 0644;
-	a_bus_drop->dev_attr.show = bus_drop_show;
-	a_bus_drop->dev_attr.store = bus_drop_store;
-
-	attrs[0] = (struct attribute *)&a_state->dev_attr;
-	attrs[1] = (struct attribute *)&a_bus_req->dev_attr;
-	attrs[2] = (struct attribute *)&a_bus_drop->dev_attr;
-	attrs[3] = NULL;
-
-	vusb->otg->sysfs_ports[grp_idx].name =
-		kasprintf(GFP_KERNEL, "%s%d", grp_name_prefix, port_id);
-	vusb->otg->sysfs_ports[grp_idx].attrs = attrs;
-
-	rc = sysfs_create_group(&dev->kobj, &vusb->otg->sysfs_ports[grp_idx]);
-	if (rc) {
-		dev_err(dev, "Can't register sysfs entry: %d\n", rc);
-		goto error;
-	}
+	vport->otg = vport_otg;
 	return 0;
-error:
-	kfree(vusb->otg->sysfs_ports[grp_idx].name);
-	kfree(a_state);
-	kfree(a_bus_req);
-	kfree(a_bus_drop);
-	kfree(attrs);
-	return rc;
 }
 
 int otg_init(struct virtio_usb *vusb)
 {
-	int rc, i, j, otg_port_count = 0;
-	struct device *dev = &vusb->vdev->dev;
+	int rc;
 	struct virtio_usb_otg *otg =
-		devm_kzalloc(dev, sizeof(*otg), GFP_KERNEL);
+		devm_kzalloc(&vusb->vdev->dev, sizeof(*otg), GFP_KERNEL);
 
 	if (!otg)
 		return -ENOMEM;
@@ -373,26 +243,18 @@ int otg_init(struct virtio_usb *vusb)
 
 	init_completion(&otg->completion);
 
+	return 0;
+}
+
+int otg_sysfs_init(struct virtio_usb *vusb)
+{
+	int i, rc;
+
 	for (i = 0; i < vusb->nports; i++)
-		if (vusb->vports[i].is_otg)
-			otg_port_count++;
-	pr_info("%s otg_port_count %d\n", __func__, otg_port_count);
-
-	if (!otg_port_count)
-		return 0;
-
-	otg->sysfs_ports =
-		kcalloc(otg_port_count, sizeof(*otg->sysfs_ports), GFP_KERNEL);
-	if (!otg->sysfs_ports)
-		return -ENOMEM;
-
-	for (i = 0, j = 0; i < vusb->nports; i++)
 		if (vusb->vports[i].is_otg) {
-			if (port_otg_init(vusb, i, j++)) {
-				pr_info("%s ENOMEM %d\n", __func__, __LINE__);
-				kfree(otg->sysfs_ports);
-				return -ENOMEM;
-			}
+			rc = otg_vport_init(vusb, i);
+			if (rc)
+				return rc;
 		}
 	return 0;
 }
@@ -401,8 +263,7 @@ void otg_deinit(struct virtio_usb *vusb)
 {
 	struct virtio_usb_otg *otg = vusb->otg;
 
-	vports_otg_deinit(vusb);
-	kfree(otg->sysfs_ports);
+	otg_vports_deinit(vusb);
 	kfree(otg);
 }
 
@@ -415,7 +276,7 @@ void otg_deinit(struct virtio_usb *vusb)
  *
  * Context: Interrupt context.
  */
-void virtio_usb_otg_evt_notify_cb(struct virtqueue *vqueue)
+static void virtio_usb_otg_evt_notify_cb(struct virtqueue *vqueue)
 {
 	struct virtio_usb *vusb = vqueue->vdev->priv;
 
@@ -427,12 +288,13 @@ void virtio_usb_otg_evt_notify_cb(struct virtqueue *vqueue)
  * The function is implemented as synchronous. Design pattern is
  * virtio_can.c/virtio_can_send_ctrl_msg()
  */
-int otg_get_role(struct virtio_usb *vusb, uint32_t port_id)
+u32 otg_get_role(struct virtio_usb *vusb, int port_id, u32 *role,
+		 u32 *supported_role)
 {
 	struct scatterlist sg_out, sg_in, *sgs[2] = { &sg_out, &sg_in };
 	struct virtqueue *vq = vusb->vqueues[VIRTIO_USB_VQ_OTG_COMMAND]->vqueue;
 	unsigned int len;
-	int role = -1;
+	u32 status = VIRTIO_USB_S_ERR_INTERNAL;
 
 	struct otg_get_role {
 		struct virtio_usb_otg_cmd_hdr cmd_hdr;
@@ -459,23 +321,26 @@ int otg_get_role(struct virtio_usb *vusb, uint32_t port_id)
 	while (!virtqueue_get_buf(vq, &len) && !virtqueue_is_broken(vq))
 		wait_for_completion(&vusb->otg->completion);
 
-	role = le32_to_cpu(msg->cmd_role.role);
+	status = le32_to_cpu(msg->cmd_role.status.code);
+	*role = le32_to_cpu(msg->cmd_role.role);
+	*supported_role = le32_to_cpu(msg->cmd_role.supported_role);
 
-	if ((role != VIRTIO_USB_ROLE_HOST) && (role != VIRTIO_USB_ROLE_DEVICE))
-		pr_err("%s - wrong role (%d)\n", __func__, role);
-	else
+	if (*role != VIRTIO_USB_ROLE_HOST && *role != VIRTIO_USB_ROLE_DEVICE)
+		pr_err("%s - wrong role (%d)\n", __func__, *role);
+	else {
 		pr_info("%s otg_role %s\n", __func__,
-			role == VIRTIO_USB_ROLE_HOST ?
+			*role == VIRTIO_USB_ROLE_HOST ?
 				"VIRTIO_USB_ROLE_HOST" :
 				"VIRTIO_USB_ROLE_DEVICE");
+	}
 
 exit:
 	kfree(msg);
 	mutex_unlock(&vusb->otg->lock);
-	return role;
+	return status;
 }
 
-void virtio_usb_otg_cmd_notify_cb(struct virtqueue *vqueue)
+static void virtio_usb_otg_cmd_notify_cb(struct virtqueue *vqueue)
 {
 	struct virtio_usb *vusb = vqueue->vdev->priv;
 

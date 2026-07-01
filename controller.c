@@ -33,10 +33,12 @@ MODULE_PARM_DESC(cmd_timeout_ms, "Command completion timeout in milliseconds");
  */
 static int virtio_usb_find_vqs(struct virtio_usb *vusb)
 {
-	vq_callback_t **callbacks = NULL;
 	unsigned int nvqs = vusb->nvqs, i;
 	struct virtqueue **vqs = NULL;
+#if KERNEL_VERSION(6, 10, 0) > LINUX_VERSION_CODE
 	const char **names = NULL;
+	vq_callback_t **callbacks = NULL;
+#endif
 	int rc = -ENOMEM;
 
 	vqs = kcalloc(nvqs, sizeof(void *), GFP_KERNEL);
@@ -74,7 +76,7 @@ static int virtio_usb_find_vqs(struct virtio_usb *vusb)
 	for (i = 0; i < nvqs; i++) {
 		if (!vusb->vqueues[i])
 			continue;
-		vqs_info[i].name = usb->vqueues[i]->name;
+		vqs_info[i].name = vusb->vqueues[i]->name;
 		vqs_info[i].callback = vusb->vqueues[i]->callback;
 	}
 	rc = virtio_find_vqs(vusb->vdev, nvqs, vqs, vqs_info, NULL);
@@ -148,7 +150,6 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 	struct virtio_usb *vusb;
 	unsigned int nvqs = VIRTIO_USB_VQ_MAX;
 	int rc = 0, i = 0, j = 0;
-	uint32_t config;
 
 	vusb = devm_kzalloc(&vdev->dev, sizeof(*vusb), GFP_KERNEL);
 	if (!vusb)
@@ -157,15 +158,7 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 	vusb->vdev = vdev;
 	vdev->priv = vusb;
 
-	virtio_cread_le(vdev, struct virtio_usb_config, ports, &config);
-
-	/* Tmp workaround. We have nports config space parameter, each vport
-	 * can be either host or device, but we do not have OTG vqueues yet to
-	 * ask device about vport role. So, just encode roles into nports.
-	 * todo - replace this workaround with the get_role(vport_idx) calls.
-	 */
-	vusb->nports = config & 0xFFFF;
-	config >>= 16;
+	virtio_cread_le(vdev, struct virtio_usb_config, ports, &vusb->nports);
 
 	if (virtio_has_feature(vdev, VIRTIO_USB_F_HOST))
 		vusb->host_role = 1;
@@ -179,9 +172,8 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 	if (virtio_has_feature(vdev, VIRTIO_USB_F_SWITCH_ROLE))
 		vusb->switch_role = 1;
 
-	dev_info(&vdev->dev, "%s nports %d (h_role %d dev_role %d) cfg %0X\n",
-		 __func__, vusb->nports, vusb->host_role, vusb->device_role,
-		 config);
+	dev_info(&vdev->dev, "%s nports %d (h_role %d dev_role %d)\n", __func__,
+		 vusb->nports, vusb->host_role, vusb->device_role);
 
 	vusb->vqueues = devm_kcalloc(&vdev->dev, nvqs, sizeof(*vusb->vqueues),
 				     GFP_KERNEL);
@@ -210,10 +202,38 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 		goto on_error;
 	}
 
+	if (vusb->host_role && vusb->device_role) {
+		rc = otg_init(vusb);
+		if (rc) {
+			dev_err(&vdev->dev, "%s otg_init() error(%d)\n",
+				__func__, rc);
+			goto on_error;
+		}
+	}
+
 	vusb->vports = devm_kcalloc(&vdev->dev, vusb->nports,
 				    sizeof(*vusb->vports), GFP_KERNEL);
 
+	if (vusb->device_role) {
+		INIT_WORK((struct work_struct *)&vusb->vq_dev_event_work,
+			  virtio_usb_dc_event_work);
+		INIT_WORK((struct work_struct *)&vusb->vq_dev_data_rx_work,
+			  virtio_usb_dc_data_work);
+
+		rc = virtio_usb_dc_event_populate(vusb);
+		if (rc) {
+			dev_err(&vdev->dev,
+				"%s virtio_usb_dc_event_populate() error(%d)\n",
+				__func__, rc);
+			goto on_error;
+		}
+	}
+
+	virtio_device_ready(vdev);
+
 	for (i = 0; i < vusb->nports; i++) {
+		vusb->vports[i].vusb = vusb;
+
 		if (vusb->host_role && !vusb->device_role) {
 			// All vports are host virtualization support only.
 			vusb->vports[i].role = VIRTIO_USB_ROLE_HOST;
@@ -225,9 +245,19 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 			 * Both roles are supported, so need to ask each vport
 			 * about supported and current roles;
 			 */
-			/* todo replace with get_role() */
-			vusb->vports[i].role = (config >> (i << 1)) & 0x1;
-			vusb->vports[i].is_otg = (config >> (i << 1)) & 0x2;
+			u32 status, role, supported_role;
+
+			status = otg_get_role(vusb, i, &role, &supported_role);
+			if (status != VIRTIO_USB_S_OK) {
+				dev_err(&vdev->dev, "%s status(%d)\n", __func__,
+					status);
+				goto on_error;
+			}
+			vusb->vports[i].role = role;
+			vusb->vports[i].is_otg =
+				supported_role &
+				(1UL << VIRTIO_USB_F_SWITCH_ROLE);
+
 			if (vusb->vports[i].is_otg && !vusb->switch_role) {
 				dev_err(&vdev->dev,
 					"%s port%d switch_role not supported\n",
@@ -244,10 +274,9 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 	}
 
 	for (i = 0; i < vusb->nports; i++)
-		dev_info(&vdev->dev, "%s port%d VIRTIO_USB_F%s\n", __func__, i,
-			 vusb->vports[i].role == VIRTIO_USB_ROLE_HOST ?
-				 "HOST" :
-				 "DEVICE");
+		dev_info(&vdev->dev, "%s port[%d] VIRTIO_USB_F_%s is_otg %s\n",
+			 __func__, i, vusb->vports[i].role ? "DEVICE" : "HOST",
+			 vusb->vports[i].is_otg ? "TRUE" : "FALSE");
 
 	if (vusb->host_role) {
 		rc = virtio_usb_hc_init(vusb, vusb->vqueues);
@@ -258,9 +287,6 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 			goto on_error;
 		}
 	}
-
-	if (!vusb->device_role)
-		goto on_exit;
 
 	for (i = 0; i < vusb->nports; i++) {
 		if (vusb->vports[i].is_otg ||
@@ -277,23 +303,14 @@ static int virtio_usb_probe(struct virtio_device *vdev)
 		}
 	}
 
-	INIT_WORK((struct work_struct *)&vusb->vq_dev_data_rx_work,
-		  virtio_usb_dc_data_work);
-	INIT_WORK((struct work_struct *)&vusb->vq_dev_event_work,
-		  virtio_usb_dc_event_work);
-	rc = virtio_usb_dc_event_populate(vusb);
-	if (rc) {
-		dev_err(&vdev->dev,
-			"%s virtio_usb_dc_event_populate() error(%d)\n",
-			__func__, rc);
-		goto on_error;
-	}
-
 	if (vusb->host_role && vusb->device_role)
-		otg_init(vusb);
+		if (otg_sysfs_init(vusb))
+			goto on_error;
 
-on_exit:
-	virtio_device_ready(vdev);
+	WRITE_ONCE(vusb->started, true);
+	if (vusb->device_role)
+		schedule_work(&vusb->vq_dev_event_work);
+
 	dev_info(&vdev->dev, "%s returns %d\n", __func__, rc);
 	return rc;
 

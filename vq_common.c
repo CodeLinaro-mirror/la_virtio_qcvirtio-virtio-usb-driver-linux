@@ -81,7 +81,7 @@ int virtio_error_to_usb(unsigned int error)
  *
  * Context: Any context.
  */
-void virtio_usb_msg_ref(struct virtio_usb_msg_common *msg)
+static void virtio_usb_msg_ref(struct virtio_usb_msg_common *msg)
 {
 	refcount_inc(&msg->ref_count);
 }
@@ -94,7 +94,7 @@ void virtio_usb_msg_ref(struct virtio_usb_msg_common *msg)
  *
  * Context: Any context.
  */
-void virtio_usb_msg_unref(struct virtio_usb_msg_common *msg)
+static void virtio_usb_msg_unref(struct virtio_usb_msg_common *msg)
 {
 	if (refcount_dec_and_test(&msg->ref_count))
 		kfree(msg);
@@ -106,7 +106,7 @@ void virtio_usb_msg_unref(struct virtio_usb_msg_common *msg)
  *
  * Context: Any context.
  */
-void *virtio_usb_msg_request(struct virtio_usb_msg_common *msg)
+static void *virtio_usb_msg_request(struct virtio_usb_msg_common *msg)
 {
 	return sg_virt(&msg->sg_request);
 }
@@ -117,7 +117,7 @@ void *virtio_usb_msg_request(struct virtio_usb_msg_common *msg)
  *
  * Context: Any context.
  */
-void *virtio_usb_msg_response(struct virtio_usb_msg_common *msg)
+static void *virtio_usb_msg_response(struct virtio_usb_msg_common *msg)
 {
 	return sg_virt(&msg->sg_response);
 }
@@ -134,8 +134,8 @@ void *virtio_usb_msg_response(struct virtio_usb_msg_common *msg)
  * Context: Any context. May sleep if @gfp flags permit.
  * Return: Allocated message on success, NULL on failure.
  */
-void *virtio_usb_msg_alloc(size_t msg_size, size_t request_size,
-			   size_t response_size, gfp_t gfp)
+static void *virtio_usb_msg_alloc(size_t msg_size, size_t request_size,
+				  size_t response_size, gfp_t gfp)
 {
 	struct virtio_usb_msg_common *msg;
 
@@ -420,7 +420,7 @@ void *virtio_usb_event_buf(struct virtio_usb_event *event)
 /**
  * virtio_usb_event_send() - Send an event to the specified event queue.
  * @event: The event that needs to be send
- * 
+ *
  *
  * Context: Any context which expects the event queue spinlock to be held by
  *          caller.

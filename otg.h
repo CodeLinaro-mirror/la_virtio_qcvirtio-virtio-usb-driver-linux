@@ -5,17 +5,20 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/usb/role.h>
 #include "controller.h"
 
 extern int otg_init(struct virtio_usb *vusb);
+extern int otg_sysfs_init(struct virtio_usb *vusb);
 extern void otg_deinit(struct virtio_usb *vusb);
-extern int otg_get_role(struct virtio_usb *vusb, uint32_t port_id);
+extern u32 otg_get_role(struct virtio_usb *vusb, int port_id, u32 *role,
+			u32 *supported_role);
 
 struct virtio_usb_port_otg {
 	struct virtio_usb *vusb;
 	struct mutex lock;
-	int bus_req;
-	int bus_drop;
+	struct usb_role_switch *sw;
+	char *sysfs_name;
 };
 
 struct virtio_usb_otg {
@@ -24,7 +27,6 @@ struct virtio_usb_otg {
 	struct completion completion;
 	struct work_struct set_role_work;
 	struct work_struct event_process_work;
-	struct attribute_group *sysfs_ports;
 };
 
 extern struct virtio_usb_queue otg_vqueues[VIRTIO_USB_VQ_OTG_MAX];

@@ -542,7 +542,9 @@ static void virtio_usb_hc_complete_urb(struct virtio_usb_data *vurb)
 
 		urb->start_frame = le32_to_cpu(response->start_frame);
 	}
+	local_bh_disable();
 	usb_hcd_giveback_urb(hcd, urb, urb->status);
+	local_bh_enable();
 	kfree(priv->sgs);
 	virtio_usb_data_unref(vurb);
 }
@@ -605,7 +607,7 @@ virtio_usb_hc_set_urb_sgs(struct virtio_usb_hc_priv *priv, gfp_t gfp)
  * Context: Any context. May sleep if @gfp flags permit.
  * Return: a pointer to allocated data or NULL on failure
  */
-struct virtio_usb_data *
+static struct virtio_usb_data *
 virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
 			 gfp_t gfp)
 {
@@ -709,8 +711,9 @@ virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
  * Context: Any context. May sleep if @gfp flags permit.
  * Return: Allocated message on success, NULL on failure.
  */
-struct virtio_usb_cmd *virtio_usb_hc_cmd_alloc(struct virtio_usb *vusb,
-					       unsigned int command, gfp_t gfp)
+static struct virtio_usb_cmd *virtio_usb_hc_cmd_alloc(struct virtio_usb *vusb,
+						      unsigned int command,
+						      gfp_t gfp)
 {
 	size_t request_size = sizeof(struct virtio_usb_host_cmd_hdr);
 	size_t response_size = sizeof(struct virtio_usb_cmd_status);
@@ -1047,7 +1050,7 @@ int virtio_usb_hc_init(struct virtio_usb *vusb,
 	spin_lock_init(&vhcd->lock);
 
 	for (i = 0; i < vusb->nports; i++)
-		if (vusb->vports[i].role == VIRTIO_USB_F_HOST)
+		if (vusb->vports[i].role == VIRTIO_USB_ROLE_HOST)
 			host_ports_cnt++;
 
 	vhcd->nports = host_ports_cnt;
@@ -1110,7 +1113,7 @@ int virtio_usb_hc_deinit(struct virtio_usb *vusb)
  *
  * Context: Interrupt.
  */
-void virtio_usb_hc_evt_process_cb(struct virtio_usb *vusb, void *event)
+static void virtio_usb_hc_evt_process_cb(struct virtio_usb *vusb, void *event)
 {
 	struct virtio_usb_event *uevent = (struct virtio_usb_event *)event;
 	struct virtio_usb_host_port_event *evt;
@@ -1219,8 +1222,8 @@ void virtio_usb_hc_evt_process_cb(struct virtio_usb *vusb, void *event)
  *
  * Context: Any context.
  */
-void virtio_usb_hc_dataq_stop_cb(struct virtio_usb *vusb,
-				 struct virtio_usb_queue *dataq)
+static void virtio_usb_hc_dataq_stop_cb(struct virtio_usb *vusb,
+					struct virtio_usb_queue *dataq)
 {
 	struct virtio_usb_hc *vhcd = vusb->vhcd;
 	struct virtio_usb_data *vurb, *vurb_tmp;
@@ -1271,7 +1274,7 @@ void virtio_usb_hc_dataq_stop_cb(struct virtio_usb *vusb,
  *
  * Context: Interrupt context.
  */
-void virtio_usb_hc_evt_notify_cb(struct virtqueue *vqueue)
+static void virtio_usb_hc_evt_notify_cb(struct virtqueue *vqueue)
 {
 	virtio_usb_evt_notify_cb(vqueue, sizeof(struct virtio_usb_dev_event));
 }
@@ -1286,7 +1289,7 @@ void virtio_usb_hc_evt_notify_cb(struct virtqueue *vqueue)
  *
  * Context: Interrupt context.
  */
-void virtio_usb_host_data_notify_cb(struct virtqueue *vqueue)
+static void virtio_usb_host_data_notify_cb(struct virtqueue *vqueue)
 {
 	struct virtio_usb *vusb = vqueue->vdev->priv;
 	struct virtio_usb_hc *vhcd = vusb->vhcd;

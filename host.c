@@ -19,9 +19,9 @@
  */
 static int virtio_usb_hc_reset(struct usb_hcd *hcd)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 
-	if (hcd == vhcd->hs) {
+	if (hcd == vhcd_vp->hs) {
 		hcd->speed = HCD_USB2;
 		hcd->self.root_hub->speed = USB_SPEED_HIGH;
 		hcd->has_tt = 1;
@@ -31,8 +31,6 @@ static int virtio_usb_hc_reset(struct usb_hcd *hcd)
 	}
 
 	hcd->self.sg_tablesize = ~0;
-	hcd->self.no_sg_constraint = 1;
-
 	return 0;
 }
 
@@ -45,15 +43,16 @@ static int virtio_usb_hc_reset(struct usb_hcd *hcd)
  */
 static int virtio_usb_hc_start(struct usb_hcd *hcd)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 	unsigned long iflags;
 
 	hcd->uses_new_polling = 1;
 	clear_bit(HCD_FLAG_POLL_RH, &hcd->flags);
 
-	spin_lock_irqsave(&vhcd->lock, iflags);
+	spin_lock_irqsave(&vhcd_vp->lock, iflags);
 	hcd->state = HC_STATE_RUNNING;
-	spin_unlock_irqrestore(&vhcd->lock, iflags);
+	spin_unlock_irqrestore(&vhcd_vp->lock, iflags);
+	hcd->self.no_sg_constraint = 1;
 
 	return 0;
 }
@@ -66,138 +65,93 @@ static int virtio_usb_hc_start(struct usb_hcd *hcd)
  */
 static void virtio_usb_hc_stop(struct usb_hcd *hcd)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 	unsigned long iflags;
 
-	spin_lock_irqsave(&vhcd->lock, iflags);
+	spin_lock_irqsave(&vhcd_vp->lock, iflags);
 	hcd->state = HC_STATE_HALT;
-	spin_unlock_irqrestore(&vhcd->lock, iflags);
+	spin_unlock_irqrestore(&vhcd_vp->lock, iflags);
 }
 
 /**
  * virtio_usb_hub_status_data() - Get the hub status data for the root hub.
- * @vhcd: VirtIO USB host controller
+ * @vhcd_vp: per-VP VirtIO USB host controller
  * @buffer: status buffer in which the hub status need to be updated
  * @ss_mode: indicates if the root hub is a super speed hub.
  *
  * Context: Any context
  * Return: 0 if the status hasn't changed, or the number of bytes in buffer.
- *
- * Ports are 0-indexed from the HCD point of view,
- * and 1-indexed from the USB core pointer of view.
  */
-static int virtio_usb_hub_status_data(struct virtio_usb_hc *vhcd, char *buffer,
-				      bool ss_mode)
+static int virtio_usb_hub_status_data(struct virtio_usb_hc_vp *vhcd_vp,
+				      char *buffer, bool ss_mode)
 {
 	unsigned int i;
-	unsigned int nbytes;
+	unsigned int nbytes = DIV_ROUND_UP(VIRTIO_USB_VP_MAX_PORTS + 1, 8);
 	int changed = 0;
 	unsigned long iflags;
-	struct usb_hcd *hcd = ss_mode ? vhcd->ss : vhcd->hs;
-
-	nbytes = (vhcd->nports / 8) + (vhcd->nports % 8 ? 1 : 0);
+	struct usb_hcd *hcd = ss_mode ? vhcd_vp->ss : vhcd_vp->hs;
 
 	memset(buffer, 0, nbytes);
 
-	for (i = 0; i < vhcd->nports; i++) {
-		struct virtio_usb_hc_port *port = &vhcd->ports[i];
+	for (i = 0; i < VIRTIO_USB_VP_MAX_PORTS; i++) {
+		struct virtio_usb_hc_port *port = &vhcd_vp->ports[i];
 		u16 value;
 
 		spin_lock_irqsave(&port->lock, iflags);
-
-		if (ss_mode)
-			value = port->ss.change.value;
-		else
-			value = port->hs.change.value;
+		value = ss_mode ? port->ss.change.value : port->hs.change.value;
+		spin_unlock_irqrestore(&port->lock, iflags);
 
 		if (value) {
 			buffer[(i + 1) / 8] |= 1 << ((i + 1) % 8);
 			changed = 1;
 		}
-
-		spin_unlock_irqrestore(&port->lock, iflags);
 	}
 	if (changed) {
-		spin_lock_irqsave(&vhcd->lock, iflags);
+		spin_lock_irqsave(&vhcd_vp->lock, iflags);
 		if (hcd->state == HC_STATE_SUSPENDED)
 			usb_hcd_resume_root_hub(hcd);
-		spin_unlock_irqrestore(&vhcd->lock, iflags);
+		spin_unlock_irqrestore(&vhcd_vp->lock, iflags);
 	}
 
 	return changed ? nbytes : 0;
 }
 
-/**
- * virtio_usb_hs_hub_status_data() - Get the hub status data for the high speed
- * hub.
- * @hcd: USB host controller device
- * @buffer: status buffer in which the hub status need to be updated
- *
- * Context: Any context
- * Return: 0 if the status hasn't changed, or the number of bytes in buffer.
- */
 static int virtio_usb_hs_hub_status_data(struct usb_hcd *hcd, char *buffer)
 {
 	return virtio_usb_hub_status_data(vhcd_get(hcd), buffer, false);
 }
 
-/**
- * virtio_usb_ss_hub_status_data() - Get the hub status data for the high speed
- * hub.
- * @hcd: USB host controller device.
- * @buffer: status buffer in which the hub status need to be updated
- *
- * Context: Any context
- * Return: 0 if the status hasn't changed, or the number of bytes in buffer.
- */
 static int virtio_usb_ss_hub_status_data(struct usb_hcd *hcd, char *buffer)
 {
 	return virtio_usb_hub_status_data(vhcd_get(hcd), buffer, true);
 }
 
 /**
- * virtio_usb_windex_to_port - Map a USB request wIndex to a host controller port
- * @vhcd:   Virtio USB host controller descriptor
- * @wIndex: wIndex based on the type; low byte contains the 1-based port number
+ * virtio_usb_windex_to_port - Map wIndex to a host controller port.
+ * @vhcd_vp: per-VP host controller
+ * @wIndex:  low byte contains the 1-based port number
  *
- * Many USB class/vendor requests encode the target port index in the low byte
- * of wIndex (per USB spec). This helper extracts the 1-based port number,
- * validates it against @vhcd->nports, and returns a pointer to the corresponding
- * port structure.
- *
- * Return:
- * * Pointer to struct virtio_usb_hc_port on success
- * * NULL if @pIndex is out of range (0 or greater than @vhcd->nports)
+ * Return: pointer to port on success, NULL if out of range.
  */
 static struct virtio_usb_hc_port *
-virtio_usb_windex_to_port(struct virtio_usb_hc *vhcd, u16 wIndex)
+virtio_usb_windex_to_port(struct virtio_usb_hc_vp *vhcd_vp, u16 wIndex)
 {
 	u16 pIndex = wIndex & 0xFF;
 
-	if ((pIndex == 0) || (pIndex > vhcd->nports))
+	if (pIndex == 0 || pIndex > VIRTIO_USB_VP_MAX_PORTS)
 		return NULL;
-	return &vhcd->ports[pIndex - 1];
+	return &vhcd_vp->ports[pIndex - 1];
 }
 
 /**
- * virtio_usb_hub_control() - Hub control request callback.
- * @hcd: USB host controller device.
- * @type: type of the control transfer request
- * @wValue: wValue based on the type
- * @wIndex: wIndex based on the type
- * @buffer: Control transfer data buffer
- * @wLength: transfer buffer length
- * @ss_mode: Indicates if the root hub is a super speed hub.
- *
- * Context: Any context
- * Return: 0 on success -errno on failure
+ * virtio_usb_hub_control() - Hub control request callback (shared HS/SS).
  */
 static int virtio_usb_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 				  u16 wIndex, char *buffer, u16 wLength,
 				  bool ss_mode)
 {
 	struct virtio_usb_hc_port *port;
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 
 	switch (type) {
 	case GetHubDescriptor: {
@@ -214,33 +168,35 @@ static int virtio_usb_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 			dsc->bDescriptorType = USB_DT_HUB;
 		}
 
-		dsc->bNbrPorts = vhcd->nports;
+		/* Fixed port count per VP — always within USB_MAXCHILDREN (31)
+		 * and USB_SS_MAXPORTS (15).
+		 */
+		dsc->bNbrPorts = VIRTIO_USB_VP_MAX_PORTS;
 
 		return 0;
 	}
 	case GetHubStatus: {
 		*((u32 *)buffer) = 0;
-
 		return 0;
 	}
 	case GetPortStatus: {
-		port = virtio_usb_windex_to_port(vhcd, wIndex);
-		if (port == NULL)
-			return -EPIPE;
 		u16 *status = (u16 *)buffer;
 		unsigned long iflags;
 
 		memset(status, 0, wLength);
 
-		spin_lock_irqsave(&port->lock, iflags);
-		if (ss_mode) {
-			status[0] = port->ss.status.value;
-			status[1] = port->ss.change.value;
-		} else {
-			status[0] = port->hs.status.value;
-			status[1] = port->hs.change.value;
+		port = virtio_usb_windex_to_port(vhcd_vp, wIndex);
+		if (port) {
+			spin_lock_irqsave(&port->lock, iflags);
+			if (ss_mode) {
+				status[0] = port->ss.status.value;
+				status[1] = port->ss.change.value;
+			} else {
+				status[0] = port->hs.status.value;
+				status[1] = port->hs.change.value;
+			}
+			spin_unlock_irqrestore(&port->lock, iflags);
 		}
-		spin_unlock_irqrestore(&port->lock, iflags);
 
 		return 0;
 	}
@@ -250,34 +206,21 @@ static int virtio_usb_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 }
 
 /**
- * virtio_usb_hs_hub_control() - VirtIO USB High speed hub control request
- * callback.
- * @hcd: High speed usb_hcd device
- * @type: type of the control transfer request
- * @wValue: wValue based on the type
- * @wIndex: wIndex based on the type
- * @buffer: control transfer data buffer
- * @wLength: transfer buffer length
- *
- * Context: Any context
- * Return: 0 on success -errno on failure
+ * virtio_usb_hs_hub_control() - VirtIO USB High speed hub control request.
  */
 static int virtio_usb_hs_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 				     u16 wIndex, char *buffer, u16 wLength)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 	struct virtio_usb_hc_port *port;
 	unsigned long iflags;
 	int rc = 0;
 
 	switch (type) {
 	case ClearPortFeature:
-		port = virtio_usb_windex_to_port(vhcd, wIndex);
-		if (port == NULL) {
-			pr_err("%s ClearPortFeature port_id error: wIndex=0x%x nports=%u\n",
-			       __func__, wIndex, vhcd->nports);
+		port = virtio_usb_windex_to_port(vhcd_vp, wIndex);
+		if (port == NULL)
 			return -EPIPE;
-		}
 
 		spin_lock_irqsave(&port->lock, iflags);
 		switch (wValue) {
@@ -301,15 +244,11 @@ static int virtio_usb_hs_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 			break;
 		}
 		spin_unlock_irqrestore(&port->lock, iflags);
-
 		break;
 	case SetPortFeature:
-		port = virtio_usb_windex_to_port(vhcd, wIndex);
-		if (port == NULL) {
-			pr_err("%s SetPortFeature port_id error: wIndex=0x%x nports=%u\n",
-			       __func__, wIndex, vhcd->nports);
+		port = virtio_usb_windex_to_port(vhcd_vp, wIndex);
+		if (port == NULL)
 			return -EPIPE;
-		}
 
 		spin_lock_irqsave(&port->lock, iflags);
 		switch (wValue) {
@@ -328,7 +267,6 @@ static int virtio_usb_hs_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 			break;
 		}
 		spin_unlock_irqrestore(&port->lock, iflags);
-
 		break;
 	default:
 		rc = virtio_usb_hub_control(hcd, type, wValue, wIndex, buffer,
@@ -354,7 +292,7 @@ static struct {
 		.bLength = USB_DT_USB_SS_CAP_SIZE,
 		.bDescriptorType = USB_DT_DEVICE_CAPABILITY,
 		.bDevCapabilityType = USB_SS_CAP_TYPE,
-		.bmAttributes = 0x00, // LTM off by default
+		.bmAttributes = 0x00,
 		.wSpeedSupported = cpu_to_le16(USB_5GBPS_OPERATION),
 		.bFunctionalitySupport = ilog2(USB_5GBPS_OPERATION),
 		.bU1devExitLat = 0x00,
@@ -363,34 +301,21 @@ static struct {
 };
 
 /**
- * virtio_usb_ss_hub_control() - VirtIO USB Super speed hub control request
- * callback.
- * @hcd: Super speed usb_hcd device
- * @type: type of the control transfer request
- * @wValue: wValue based on the type
- * @wIndex: wIndex based on the type
- * @buffer: control transfer data buffer
- * @wLength: transfer buffer length
- *
- * Context: Any context
- * Return: 0 on success -errno on failure
+ * virtio_usb_ss_hub_control() - VirtIO USB Super speed hub control request.
  */
 static int virtio_usb_ss_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 				     u16 wIndex, char *buffer, u16 wLength)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
 	struct virtio_usb_hc_port *port;
 	unsigned long iflags;
 	int rc = 0;
 
 	switch (type) {
 	case ClearPortFeature:
-		port = virtio_usb_windex_to_port(vhcd, wIndex);
-		if (port == NULL) {
-			pr_err("%s ClearPortFeature port_id error: wIndex=0x%x nports=%u\n",
-			       __func__, wIndex, vhcd->nports);
+		port = virtio_usb_windex_to_port(vhcd_vp, wIndex);
+		if (port == NULL)
 			return -EPIPE;
-		}
 
 		spin_lock_irqsave(&port->lock, iflags);
 		switch (wValue) {
@@ -411,7 +336,6 @@ static int virtio_usb_ss_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 			break;
 		}
 		spin_unlock_irqrestore(&port->lock, iflags);
-
 		break;
 	case DeviceRequest | USB_REQ_GET_DESCRIPTOR: {
 		u8 dtype = (wValue >> 8) & 0xff;
@@ -432,12 +356,9 @@ static int virtio_usb_ss_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 		break;
 	}
 	case SetPortFeature: {
-		port = virtio_usb_windex_to_port(vhcd, wIndex);
-		if (port == NULL) {
-			pr_err("%s SetPortFeature port_id error: wIndex=0x%x, nports=%u\n",
-			       __func__, wIndex, vhcd->nports);
+		port = virtio_usb_windex_to_port(vhcd_vp, wIndex);
+		if (port == NULL)
 			return -EPIPE;
-		}
 
 		spin_lock_irqsave(&port->lock, iflags);
 		switch (wValue) {
@@ -445,7 +366,7 @@ static int virtio_usb_ss_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 		case USB_PORT_FEAT_BH_PORT_RESET:
 			port->ss.status.bits.enable = 1;
 
-			if (port->ss.status.bits.link_state != 0x00) { /* U0 */
+			if (port->ss.status.bits.link_state != 0x00) {
 				port->ss.status.bits.link_state = 0x00;
 				port->ss.change.bits.link_state = 1;
 			}
@@ -465,7 +386,6 @@ static int virtio_usb_ss_hub_control(struct usb_hcd *hcd, u16 type, u16 wValue,
 			break;
 		}
 		spin_unlock_irqrestore(&port->lock, iflags);
-
 		break;
 	}
 	default:
@@ -488,8 +408,6 @@ struct virtio_usb_hc_priv {
  * virtio_usb_hc_complete_urb() - Completes a URB
  * @vurb: virtio_usb_data message.
  *
- * This function completes a URB.
- *
  * Context: Process context.
  */
 static void virtio_usb_hc_complete_urb(struct virtio_usb_data *vurb)
@@ -499,11 +417,19 @@ static void virtio_usb_hc_complete_urb(struct virtio_usb_data *vurb)
 	struct virtio_usb_response *response;
 	struct virtio_usb_iso_status *iso_urb_status;
 	struct virtio_usb_hc_port *port = priv->port;
-	struct usb_hcd *hcd = port_vhcd_get(port);
 	struct urb *urb = priv->urb;
+	struct usb_hcd *hcd;
 	unsigned long flags;
 	int i;
 	unsigned int status;
+
+	if (unlikely(!urb || !urb->dev || !urb->dev->bus)) {
+		kfree(priv->sgs);
+		virtio_usb_data_unref(vurb);
+		return;
+	}
+
+	hcd = bus_to_hcd(urb->dev->bus);
 
 	response = virtio_usb_data_response(vurb);
 
@@ -519,6 +445,11 @@ static void virtio_usb_hc_complete_urb(struct virtio_usb_data *vurb)
 
 	urb->status = virtio_error_to_usb(status);
 	urb->actual_length = le32_to_cpu(response->actual_length);
+	if (urb->status == -EINVAL)
+		dev_err(&urb->dev->dev,
+			"URB ep%02x status -EINVAL from virtio status %u actual=%d\n",
+			urb->ep->desc.bEndpointAddress, status,
+			urb->actual_length);
 
 	if (usb_pipeisoc(urb->pipe) || usb_pipeint(urb->pipe))
 		urb->interval = le32_to_cpu(response->interval);
@@ -550,13 +481,7 @@ static void virtio_usb_hc_complete_urb(struct virtio_usb_data *vurb)
 }
 
 /**
- * virtio_usb_hc_set_urb_sgs() - Set urb sgs when total sg elements
- * in URB is more than one.
- * @priv: VirtIO usb host priv
- * @gfp: Kernel flags for memory allocation.
- *
- * Context: Any context. May sleep if @gfp flags permit.
- * Return: a pointer to the scattergather list  or NULL on failure
+ * virtio_usb_hc_set_urb_sgs() - Set urb sgs when total sg elements > 1.
  */
 static struct scatterlist *
 virtio_usb_hc_set_urb_sgs(struct virtio_usb_hc_priv *priv, gfp_t gfp)
@@ -603,9 +528,6 @@ virtio_usb_hc_set_urb_sgs(struct virtio_usb_hc_priv *priv, gfp_t gfp)
  * @port: VirtIO USB HC port
  * @urb: The urb request
  * @gfp: Kernel flags for memory allocation.
- *
- * Context: Any context. May sleep if @gfp flags permit.
- * Return: a pointer to allocated data or NULL on failure
  */
 static struct virtio_usb_data *
 virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
@@ -635,14 +557,14 @@ virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
 	priv = vurb->priv;
 	priv->port = port;
 	priv->urb = urb;
-	vurb->msg.queue = port->vhcd->hcqs[VIRTIO_USB_VQ_DATA_IDX];
+	vurb->msg.queue = port->vhcd_vp->hcqs[VIRTIO_USB_VQ_DATA_IDX];
 
 	INIT_LIST_HEAD(&vurb->list);
 
 	request = virtio_usb_data_request(vurb);
 	response = virtio_usb_data_response(vurb);
 
-	response->status = cpu_to_be32(VIRTIO_USB_S_ERR_CANCELLED);
+	response->status = cpu_to_le32(VIRTIO_USB_S_ERR_CANCELLED);
 
 	if (usb_pipeisoc(urb->pipe)) {
 		iso_packet = (void *)request + sizeof(*request);
@@ -654,7 +576,8 @@ virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
 		ep |= VIRTIO_USB_EP_DIR_IN;
 
 	request->endpoint = cpu_to_le16(ep);
-	request->port = cpu_to_le16(port->port_id);
+	request->vp_idx = cpu_to_le16((u16)port->vhcd_vp->vp_idx);
+	request->port = cpu_to_le16((u16)port->port_id);
 
 	if (urb->transfer_flags & URB_SHORT_NOT_OK)
 		transfer_flags |= VIRTIO_USB_FLAG_SHORT_NOT_OK;
@@ -702,16 +625,9 @@ virtio_usb_hc_data_alloc(struct virtio_usb_hc_port *port, struct urb *urb,
 
 /**
  * virtio_usb_hc_cmd_alloc() - Allocate and initialize a host command message.
- * @vusb: VirtIO usb device
- * @command: command message
- * @gfp: Kernel flags for memory allocation.
- *
- * The message will be automatically freed when the ref_count value is 0.
- *
- * Context: Any context. May sleep if @gfp flags permit.
- * Return: Allocated message on success, NULL on failure.
  */
 static struct virtio_usb_cmd *virtio_usb_hc_cmd_alloc(struct virtio_usb *vusb,
+						      unsigned int vp_idx,
 						      unsigned int command,
 						      gfp_t gfp)
 {
@@ -739,10 +655,30 @@ static struct virtio_usb_cmd *virtio_usb_hc_cmd_alloc(struct virtio_usb *vusb,
 			virtio_usb_cmd_response(cmd);
 
 		hdr->code = cpu_to_le32(command);
-		cmd->msg.queue = vusb->vhcd->hcqs[VIRTIO_USB_VQ_COMMAND_IDX];
+		cmd->msg.queue = vusb->vports[vp_idx]
+					 .vhc->hcqs[VIRTIO_USB_VQ_COMMAND_IDX];
 		status->code = cpu_to_le32(VIRTIO_USB_S_ERR_CANCELLED);
 	}
 	return cmd;
+}
+
+/**
+ * virtio_usb_port_from_urb() - Look up the port for a URB.
+ *
+ * urb->dev->portnum is the 1-based port number on the root hub, which
+ * equals port_id + 1. The HCD identifies which VP.
+ *
+ * Returns NULL if the slot is out of range.
+ */
+static struct virtio_usb_hc_port *virtio_usb_port_from_urb(struct usb_hcd *hcd,
+							   struct urb *urb)
+{
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
+	int slot = urb->dev->portnum - 1;
+
+	if (slot < 0 || slot >= VIRTIO_USB_VP_MAX_PORTS)
+		return NULL;
+	return &vhcd_vp->ports[slot];
 }
 
 /**
@@ -757,21 +693,19 @@ static struct virtio_usb_cmd *virtio_usb_hc_cmd_alloc(struct virtio_usb *vusb,
 static int virtio_usb_hc_enqueue(struct usb_hcd *hcd, struct urb *urb,
 				 gfp_t mem_flags)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
-	struct virtio_usb *vusb = vhcd->vusb;
-	struct virtio_usb_hc_port *port = NULL;
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
+	struct virtio_usb *vusb = vhcd_vp->vusb;
+	struct virtio_usb_hc_port *port;
 	struct virtio_usb_data *vurb;
 	struct virtio_usb_hc_priv *priv;
 	struct scatterlist sg;
 	struct scatterlist *psg_data = &sg, *out_sgs = NULL, *in_sgs = NULL;
-
 	unsigned long flags;
 	int rc = 0;
 
-	if (urb->dev->portnum - 1 >= vhcd->nports || urb->dev->portnum - 1 < 0)
-		return -EINVAL;
-
-	port = &vhcd->ports[urb->dev->portnum - 1];
+	port = virtio_usb_port_from_urb(hcd, urb);
+	if (!port)
+		return -ENODEV;
 
 	vurb = virtio_usb_hc_data_alloc(port, urb, mem_flags);
 	if (!vurb)
@@ -787,7 +721,7 @@ static int virtio_usb_hc_enqueue(struct usb_hcd *hcd, struct urb *urb,
 			rc = -ENOMEM;
 			goto on_exit;
 		}
-	} else if (urb->sg) {
+	} else if (urb->transfer_buffer_length && urb->sg) {
 		sg_init_one(psg_data, sg_virt(urb->sg),
 			    urb->transfer_buffer_length);
 	} else {
@@ -800,7 +734,7 @@ static int virtio_usb_hc_enqueue(struct usb_hcd *hcd, struct urb *urb,
 		spin_unlock_irqrestore(&port->lock, flags);
 		goto on_exit;
 	}
-	urb->hcpriv = vurb; // used to cancel urb
+	urb->hcpriv = vurb;
 	list_add_tail(&vurb->list, &port->pending_urb_list);
 	spin_unlock_irqrestore(&port->lock, flags);
 
@@ -840,20 +774,23 @@ on_exit:
 static int virtio_usb_hc_dequeue(struct usb_hcd *hcd, struct urb *urb,
 				 int status)
 {
-	struct virtio_usb_hc *vhcd = vhcd_get(hcd);
-	struct virtio_usb *vusb = vhcd->vusb;
-	struct virtio_usb_hc_port *port = &vhcd->ports[urb->dev->portnum - 1];
+	struct virtio_usb_hc_vp *vhcd_vp = vhcd_get(hcd);
+	struct virtio_usb *vusb = vhcd_vp->vusb;
+	struct virtio_usb_hc_port *port;
 	struct virtio_usb_host_cmd_cancel *cancel;
-	struct virtio_usb_data *vurb = urb->hcpriv;
+	struct virtio_usb_data *vurb;
 	struct virtio_usb_cmd *cmd;
 	int rc;
 	unsigned long flags;
+
+	port = virtio_usb_port_from_urb(hcd, urb);
+	if (!port)
+		return -ENODEV;
 
 	spin_lock_irqsave(&port->lock, flags);
 
 	vurb = urb->hcpriv;
 	if (!vurb) {
-		/* URB already completed from the completion handler*/
 		spin_unlock_irqrestore(&port->lock, flags);
 		return -EIDRM;
 	}
@@ -864,13 +801,13 @@ static int virtio_usb_hc_dequeue(struct usb_hcd *hcd, struct urb *urb,
 	if (rc)
 		return rc;
 
-	cmd = virtio_usb_hc_cmd_alloc(vusb, VIRTIO_USB_CMD_HOST_CANCEL,
-				      GFP_KERNEL);
-
+	cmd = virtio_usb_hc_cmd_alloc(vusb, vhcd_vp->vp_idx,
+				      VIRTIO_USB_CMD_HOST_CANCEL, GFP_ATOMIC);
 	if (!cmd)
 		return -ENOMEM;
 
 	cancel = virtio_usb_cmd_request(cmd);
+	cancel->hdr.port = cpu_to_le32(port->port_id);
 	cancel->tag = cpu_to_le64((uintptr_t)vurb);
 
 	return virtio_usb_cmd_send_async(vusb, NULL, NULL, cmd);
@@ -878,10 +815,6 @@ static int virtio_usb_hc_dequeue(struct usb_hcd *hcd, struct urb *urb,
 
 /**
  * virtio_usb_hc_get_frame() - Get the current hw frame number
- * @hcd: USB host controller device
- *
- * Context: Any context
- * Return: 0 on success -errno on failure
  */
 static int virtio_usb_hc_get_frame(struct usb_hcd *hcd)
 {
@@ -929,52 +862,61 @@ static struct hc_driver virtio_usb_ss_hc_driver = {
 };
 
 /**
- * virtio_usb_add_hcd() - Adds virtIO highspeed and super speed hcds
- * @vusb: VirtIO usb device.
- *
- * Context: Any context.
- * Return: 0 on success, -errno on failure.
+ * virtio_usb_add_hcd() - Add HS and SS HCDs for one VP.
+ * @vusb:    VirtIO usb device.
+ * @vhcd_vp: per-VP host controller to populate.
  */
-static int virtio_usb_add_hcd(struct virtio_usb *vusb)
+static int virtio_usb_add_hcd(struct virtio_usb *vusb,
+			      struct virtio_usb_hc_vp *vhcd_vp)
 {
 	struct virtio_device *vdev = vusb->vdev;
 	struct device *dev = &vdev->dev;
-	struct virtio_usb_hc *vhcd = vusb->vhcd;
+	const char *name;
 	int rc;
 
-	vhcd->vusb = vusb;
-
-	vhcd->hs = usb_create_hcd(&virtio_usb_hs_hc_driver, dev, dev_name(dev));
-	if (!vhcd->hs)
+	/* usb_create_hcd()/usb_create_shared_hcd() store this pointer as-is
+	 * in hcd->self.bus_name (no copy is made) - it must stay valid for
+	 * the lifetime of the HCD, so it cannot be a stack buffer. Allocate
+	 * it from the parent virtio device, which outlives the HCDs.
+	 */
+	name = devm_kasprintf(&vusb->vdev->dev, GFP_KERNEL, "%s-vp%u",
+			      dev_name(dev), vhcd_vp->vp_idx);
+	if (!name)
 		return -ENOMEM;
 
-	vhcd_set(vhcd->hs, vhcd);
+	vhcd_vp->hs = usb_create_hcd(&virtio_usb_hs_hc_driver, dev, name);
+	if (!vhcd_vp->hs)
+		return -ENOMEM;
 
-	rc = usb_add_hcd(vhcd->hs, 0, 0);
+	vhcd_set(vhcd_vp->hs, vhcd_vp);
+
+	vhcd_vp->hs->skip_phy_initialization = 1;
+	rc = usb_add_hcd(vhcd_vp->hs, 0, 0);
 	if (rc)
 		goto on_put_hs;
 
-	vhcd->ss = usb_create_shared_hcd(&virtio_usb_ss_hc_driver, dev,
-					 dev_name(dev), vhcd->hs);
-	if (!vhcd->ss) {
+	vhcd_vp->ss = usb_create_shared_hcd(&virtio_usb_ss_hc_driver, dev, name,
+					    vhcd_vp->hs);
+	if (!vhcd_vp->ss) {
 		rc = -ENOMEM;
 		goto on_remove_hs;
 	}
 
-	vhcd_set(vhcd->ss, vhcd);
+	vhcd_set(vhcd_vp->ss, vhcd_vp);
 
-	rc = usb_add_hcd(vhcd->ss, 0, 0);
+	vhcd_vp->ss->skip_phy_initialization = 1;
+	rc = usb_add_hcd(vhcd_vp->ss, 0, 0);
 	if (rc)
 		goto on_put_ss;
 
 	return 0;
 
 on_put_ss:
-	usb_put_hcd(vhcd->ss);
+	usb_put_hcd(vhcd_vp->ss);
 on_remove_hs:
-	usb_remove_hcd(vhcd->hs);
+	usb_remove_hcd(vhcd_vp->hs);
 on_put_hs:
-	usb_put_hcd(vhcd->hs);
+	usb_put_hcd(vhcd_vp->hs);
 
 	return rc;
 }
@@ -986,10 +928,15 @@ on_put_hs:
  * Context: Any context.
  * Return: 0 on success -errno on failure
  */
-static int virtio_usb_hc_event_populate(struct virtio_usb *vusb)
+int virtio_usb_hc_event_populate(struct virtio_usb *vusb)
 {
+	/* The host event queue is shared across every host-role VP and
+	 * lives at the struct virtio_usb level - not owned by any single
+	 * VP - since a host-role VP may not exist yet (e.g. a dual-role
+	 * OTG instance where every port currently reports device role).
+	 */
 	struct virtio_usb_queue *evt_queue =
-		vusb->vhcd->hcqs[VIRTIO_USB_VQ_EVENT_IDX];
+		&vusb->vqueues[vusb->host_vq_base + VIRTIO_USB_VQ_EVENT_IDX];
 	struct virtio_usb_event *events;
 
 	events = virtio_usb_events_alloc(
@@ -999,17 +946,21 @@ static int virtio_usb_hc_event_populate(struct virtio_usb *vusb)
 }
 
 /**
- * virtio_usb_hc_rx_work() - Worker to get all completed data message
- * from the virtqueue and call the completion handler.
- * @work: kernel work to handle data message completion.
+ * virtio_usb_hc_rx_work() - Worker to drain completed data messages.
+ * @work: kernel work item embedded in struct virtio_usb.
+ *
+ * The data virtqueue is shared across all host-role VPs, so the work
+ * item that drains it lives on struct virtio_usb itself instead of on
+ * any single VP (mirrors vq_dev_data_rx_work on the device-role side).
  *
  * Context: Process context.
  */
-static void virtio_usb_hc_rx_work(struct work_struct *work)
+void virtio_usb_hc_rx_work(struct work_struct *work)
 {
-	struct virtio_usb_hc *vhcd =
-		container_of(work, struct virtio_usb_hc, data_rx_work);
-	struct virtio_usb_queue *dataq = vhcd->hcqs[VIRTIO_USB_VQ_DATA_IDX];
+	struct virtio_usb *vusb =
+		container_of(work, struct virtio_usb, vq_host_data_rx_work);
+	struct virtio_usb_queue *dataq =
+		&vusb->vqueues[vusb->host_vq_base + VIRTIO_USB_VQ_DATA_IDX];
 	u32 length;
 	struct virtio_usb_data *vurb;
 
@@ -1028,157 +979,190 @@ static void virtio_usb_hc_rx_work(struct work_struct *work)
 }
 
 /**
- * virtio_usb_hc_init() - Initializes the host role.
- * @vusb: VirtIO USB device
- * @queues: Pointer to host virtqueue wrapper
+ * virtio_usb_hc_vp_init() - Initialize the host controller for one VP.
+ * @vusb:    VirtIO USB device
+ * @vp_idx:  VP index (0..nports-1)
  *
  * Context: Any context.
  * Return: 0 on success -errno on failure
  */
-int virtio_usb_hc_init(struct virtio_usb *vusb,
-		       struct virtio_usb_queue **queues)
+int virtio_usb_hc_vp_init(struct virtio_usb *vusb, unsigned int vp_idx)
 {
-	struct virtio_usb_hc *vhcd;
-	int i, rc = 0, host_ports_cnt = 0;
+	struct virtio_usb_hc_vp *vhcd_vp;
+	unsigned int i;
+	int rc;
 
-	vhcd = devm_kzalloc(&vusb->vdev->dev, sizeof(*vhcd), GFP_KERNEL);
-	if (!vhcd)
+	vhcd_vp = devm_kzalloc(&vusb->vdev->dev, sizeof(*vhcd_vp), GFP_KERNEL);
+	if (!vhcd_vp)
 		return -ENOMEM;
 
-	vusb->vhcd = vhcd;
+	vhcd_vp->vusb = vusb;
+	vhcd_vp->vp_idx = vp_idx;
+	spin_lock_init(&vhcd_vp->lock);
 
-	spin_lock_init(&vhcd->lock);
+	/* Pre-allocate all port structs. Reused across connect/disconnect. */
+	for (i = 0; i < VIRTIO_USB_VP_MAX_PORTS; i++) {
+		struct virtio_usb_hc_port *port = &vhcd_vp->ports[i];
 
-	for (i = 0; i < vusb->nports; i++)
-		if (vusb->vports[i].role == VIRTIO_USB_ROLE_HOST)
-			host_ports_cnt++;
-
-	vhcd->nports = host_ports_cnt;
-
-	vhcd->ports = devm_kcalloc(&vusb->vdev->dev, vhcd->nports,
-				   sizeof(*vhcd->ports), GFP_KERNEL);
-	if (!vhcd->ports)
-		return -ENOMEM;
-
-	for (i = 0; i < vhcd->nports; i++) {
-		struct virtio_usb_hc_port *port = &vhcd->ports[i];
-
-		port->vhcd = vhcd;
+		port->vhcd_vp = vhcd_vp;
 		INIT_LIST_HEAD(&port->pending_urb_list);
 		spin_lock_init(&port->lock);
 		port->port_id = i;
-
 		port->ss.status.bits.link_state = 0x05; /* RX_DETECT */
 	}
-	vhcd->hcqs = queues;
+	for (i = 0; i < VIRTIO_USB_VQ_HOST_MAX; i++)
+		vhcd_vp->hcqs[i] = &vusb->vqueues[vusb->host_vq_base + i];
 
-	rc = virtio_usb_hc_event_populate(vusb);
+	/* Install into the port before add_hcd so vhcd_vp->vusb is set */
+	spin_lock(&vusb->vports[vp_idx].vhc_lock);
+	vusb->vports[vp_idx].vhc = vhcd_vp;
+	spin_unlock(&vusb->vports[vp_idx].vhc_lock);
 
-	INIT_WORK((struct work_struct *)&vhcd->data_rx_work,
-		  virtio_usb_hc_rx_work);
-
-	rc = virtio_usb_add_hcd(vusb);
-
-	return rc;
-}
-
-/**
- * virtio_usb_hc_deinit() - Deinitializes the host role.
- * @vusb: VirtIO USB device
- *
- * Context: Any context.
- * Return: 0 on success -errno on failure
- */
-int virtio_usb_hc_deinit(struct virtio_usb *vusb)
-{
-	/*
-	 * Disconnects the root hub, then reverses the effects of usb_add_hcd(),
-	 * invoking the HCD's stop() methods.
-	 */
-	usb_remove_hcd(vusb->vhcd->hs);
-	usb_put_hcd(vusb->vhcd->hs);
-	usb_remove_hcd(vusb->vhcd->ss);
-	usb_put_hcd(vusb->vhcd->ss);
-
-	vusb->vhcd->hs = NULL;
-	vusb->vhcd->ss = NULL;
+	/* Add HCDs first so hs/ss are valid before any PORT_CONNECTED event */
+	rc = virtio_usb_add_hcd(vusb, vhcd_vp);
+	if (rc) {
+		spin_lock(&vusb->vports[vp_idx].vhc_lock);
+		vusb->vports[vp_idx].vhc = NULL;
+		spin_unlock(&vusb->vports[vp_idx].vhc_lock);
+		return rc;
+	}
 
 	return 0;
 }
 
 /**
- * virtio_usb_hc_evt_process_cb() - Process an event from the virtio-usb device.
- * @vusb: VirtIO USB device.
- * @event: VirtIO usb host controller event.
- *
- * Context: Interrupt.
+ * virtio_usb_hc_vp_deinit() - Deinitialize the host controller for one VP.
+ * @vusb:   VirtIO USB device
+ * @vp_idx: VP index
  */
-static void virtio_usb_hc_evt_process_cb(struct virtio_usb *vusb, void *event)
+int virtio_usb_hc_vp_deinit(struct virtio_usb *vusb, unsigned int vp_idx)
 {
-	struct virtio_usb_event *uevent = (struct virtio_usb_event *)event;
+	struct virtio_usb_hc_vp *vhcd_vp;
+
+	spin_lock(&vusb->vports[vp_idx].vhc_lock);
+	vhcd_vp = vusb->vports[vp_idx].vhc;
+	spin_unlock(&vusb->vports[vp_idx].vhc_lock);
+
+	if (!vhcd_vp)
+		return 0;
+
+	usb_remove_hcd(vhcd_vp->ss);
+	usb_put_hcd(vhcd_vp->ss);
+	usb_remove_hcd(vhcd_vp->hs);
+	usb_put_hcd(vhcd_vp->hs);
+
+	vhcd_vp->ss = NULL;
+	vhcd_vp->hs = NULL;
+
+	spin_lock(&vusb->vports[vp_idx].vhc_lock);
+	vusb->vports[vp_idx].vhc = NULL;
+	spin_unlock(&vusb->vports[vp_idx].vhc_lock);
+	return 0;
+}
+
+/**
+ * virtio_usb_hc_evt_process_one() - Process a single host port event.
+ * @uevent: VirtIO usb host controller event.
+ *
+ * Context: Process context (called from virtio_usb_hc_evt_work()).
+ */
+static void virtio_usb_hc_evt_process_one(struct virtio_usb_event *uevent)
+{
+	struct virtio_usb *vusb = uevent->vusb;
 	struct virtio_usb_host_port_event *evt;
-	unsigned int port_id;
+	unsigned int vp_idx, port_id;
+	struct virtio_usb_hc_vp *vhcd_vp;
 	struct virtio_usb_hc_port *port;
 	struct usb_hcd *hcd = NULL;
 	unsigned long iflags;
 
-	if (!vusb->vhcd)
-		return;
-
 	evt = (struct virtio_usb_host_port_event *)virtio_usb_event_buf(uevent);
+	vp_idx = le32_to_cpu(evt->vp_idx);
 	port_id = le32_to_cpu(evt->port_id);
-	port = &vusb->vhcd->ports[port_id];
+
+	if (vp_idx >= vusb->nports || !vusb->vports) {
+		dev_err_ratelimited(
+			&vusb->vdev->dev,
+			"virtio_usb: PORT event vp_idx %u invalid (nports=%u), ignoring\n",
+			vp_idx, vusb->nports);
+		return;
+	}
+
+	if (port_id >= VIRTIO_USB_VP_MAX_PORTS) {
+		dev_err_ratelimited(
+			&vusb->vdev->dev,
+			"virtio_usb: PORT event port_id %u >= VP_MAX_PORTS %u, ignoring\n",
+			port_id, VIRTIO_USB_VP_MAX_PORTS);
+		return;
+	}
+
+	/* vhc can be concurrently init/deinit'd by an OTG role switch
+	 * (virtio_usb_otg_event_process() runs on its own workqueue) -
+	 * vhc_lock protects only the pointer read itself; the vhcd_vp it
+	 * points to remains valid for as long as we hold a reference to
+	 * it here, since virtio_usb_hc_vp_deinit() only clears the
+	 * vports[vp_idx].vhc pointer under the same lock, it does not
+	 * free vhcd_vp itself (devm-managed, freed at device teardown).
+	 */
+	spin_lock(&vusb->vports[vp_idx].vhc_lock);
+	vhcd_vp = vusb->vports[vp_idx].vhc;
+	spin_unlock(&vusb->vports[vp_idx].vhc_lock);
+
+	if (!vhcd_vp) {
+		dev_err_ratelimited(
+			&vusb->vdev->dev,
+			"virtio_usb: PORT event vp_idx %u not host-role, ignoring\n",
+			vp_idx);
+		return;
+	}
+
+	port = &vhcd_vp->ports[port_id];
 
 	spin_lock_irqsave(&port->lock, iflags);
 	switch (le32_to_cpu(evt->code)) {
 	case VIRTIO_USB_EVT_HOST_PORT_CONNECTED:
+		/* Reinitialize the pre-allocated port struct in place */
+		memset(&port->hs, 0, sizeof(port->hs));
+		memset(&port->ss, 0, sizeof(port->ss));
+		port->ss.status.bits.link_state = 0x05; /* RX_DETECT */
+
 		switch (le32_to_cpu(evt->speed)) {
 		case USB_SPEED_SUPER_PLUS:
 		case USB_SPEED_SUPER:
 			port->ss.status.bits.connect = 1;
 			port->ss.status.bits.enable = 1;
 			port->ss.status.bits.link_state = 0x00; /* U0 */
-
 			port->ss.change.bits.connect = 1;
 			port->ss.change.bits.link_state = 1;
-
-			hcd = vusb->vhcd->ss;
-
+			hcd = vhcd_vp->ss;
 			break;
 		case USB_SPEED_HIGH:
 		case USB_SPEED_FULL:
 		case USB_SPEED_LOW:
 			port->hs.status.bits.connect = 1;
 			port->hs.change.bits.connect = 1;
-
 			if (le32_to_cpu(evt->speed) == USB_SPEED_HIGH)
 				port->hs.status.bits.high_speed = 1;
 			if (le32_to_cpu(evt->speed) == USB_SPEED_LOW)
 				port->hs.status.bits.low_speed = 1;
-
-			hcd = vusb->vhcd->hs;
-
+			hcd = vhcd_vp->hs;
 			break;
 		default:
 			break;
 		}
-
 		port->speed = le32_to_cpu(evt->speed);
-
 		break;
+
 	case VIRTIO_USB_EVT_HOST_PORT_DISCONNECTED:
-		switch (le32_to_cpu(port->speed)) {
+		switch (port->speed) {
 		case USB_SPEED_SUPER_PLUS:
 		case USB_SPEED_SUPER:
 			port->ss.status.bits.connect = 0;
 			port->ss.status.bits.enable = 0;
 			port->ss.status.bits.link_state = 0x05; /* RX_DETECT */
-
 			port->ss.change.bits.connect = 1;
 			port->ss.change.bits.link_state = 1;
-
-			hcd = vusb->vhcd->ss;
-
+			hcd = vhcd_vp->ss;
 			break;
 		case USB_SPEED_HIGH:
 		case USB_SPEED_FULL:
@@ -1187,120 +1171,183 @@ static void virtio_usb_hc_evt_process_cb(struct virtio_usb *vusb, void *event)
 			port->hs.status.bits.enable = 0;
 			port->hs.status.bits.low_speed = 0;
 			port->hs.status.bits.high_speed = 0;
-
 			port->hs.change.bits.connect = 1;
 			port->hs.change.bits.enable = 1;
-
 			if (port->hs.status.bits.suspend) {
 				port->hs.status.bits.suspend = 0;
 				port->hs.change.bits.suspend = 1;
 			}
-
-			hcd = vusb->vhcd->hs;
-
+			hcd = vhcd_vp->hs;
 			break;
 		default:
 			break;
 		}
-
 		port->speed = USB_SPEED_UNKNOWN;
-
 		break;
 	}
 	spin_unlock_irqrestore(&port->lock, iflags);
 
 	if (hcd)
 		usb_hcd_poll_rh_status(hcd);
-
-	virtio_usb_event_send(event);
 }
 
 /**
- * virtio_usb_hc_dataq_stop_cb() - Stop data virtqueue
- * @vusb: VirtIO usb device.
- * @dataq: host data virtqueue wrapper
+ * virtio_usb_hc_evt_work() - Host event queue receive worker.
+ * @work: kernel work item embedded in struct virtio_usb.
  *
- * Context: Any context.
+ * The host event queue is shared across all host-role VPs and its VP
+ * may not even exist yet (or may be concurrently torn down by an OTG
+ * role switch), so events are drained and processed here, in process
+ * context, instead of directly inside the interrupt-context notify
+ * callback - this lets virtio_usb_hc_evt_process_one() safely take
+ * vhc_lock without needing an atomic-context-safe primitive on the
+ * writer side (virtio_usb_hc_vp_init()/_deinit() sleep).
+ *
+ * Context: Process context.
+ */
+void virtio_usb_hc_evt_work(struct work_struct *work)
+{
+	struct virtio_usb *vusb =
+		container_of(work, struct virtio_usb, vq_host_evt_work);
+	struct virtio_usb_queue *evtq =
+		&vusb->vqueues[vusb->host_vq_base + VIRTIO_USB_VQ_EVENT_IDX];
+
+	virtio_usb_evt_work(evtq, virtio_usb_hc_evt_process_one);
+}
+
+/**
+ * virtio_usb_hc_dataq_stop_cb() - Stop data virtqueue, force-complete all
+ * pending URBs with -ESHUTDOWN.
  */
 static void virtio_usb_hc_dataq_stop_cb(struct virtio_usb *vusb,
 					struct virtio_usb_queue *dataq)
 {
-	struct virtio_usb_hc *vhcd = vusb->vhcd;
 	struct virtio_usb_data *vurb, *vurb_tmp;
 	struct virtio_usb_hc_priv *priv;
 	struct usb_hcd *hcd;
-	int i;
+	unsigned int vp_idx, slot;
 	unsigned long flags;
 
 	virtio_usb_dataq_stop_cb(vusb, dataq);
 
-	if (!vhcd)
+	if (!vusb->vports)
 		return;
 
-	cancel_work_sync((struct work_struct *)&vhcd->data_rx_work);
+	/* The data virtqueue is shared across all host-role VPs, so the
+	 * work item that drains it lives on struct virtio_usb itself.
+	 */
+	cancel_work_sync(&vusb->vq_host_data_rx_work);
 
-	for (i = 0; i < vhcd->nports; i++) {
-		struct virtio_usb_hc_port *port = &vhcd->ports[i];
+	for (vp_idx = 0; vp_idx < vusb->nports; vp_idx++) {
+		struct virtio_usb_hc_vp *vhcd_vp;
 
-		hcd = port_vhcd_get(port);
+		spin_lock(&vusb->vports[vp_idx].vhc_lock);
+		vhcd_vp = vusb->vports[vp_idx].vhc;
+		spin_unlock(&vusb->vports[vp_idx].vhc_lock);
 
-		spin_lock_irqsave(&port->lock, flags);
-		list_for_each_entry(vurb, &port->pending_urb_list, list) {
-			priv = (struct virtio_usb_hc_priv *)vurb->priv;
-			usb_hcd_unlink_urb_from_ep(hcd, priv->urb);
-			priv->urb->hcpriv = NULL;
-		}
-		spin_unlock_irqrestore(&port->lock, flags);
+		if (!vhcd_vp)
+			continue;
 
-		list_for_each_entry_safe(vurb, vurb_tmp,
-					 &port->pending_urb_list, list) {
-			priv = (struct virtio_usb_hc_priv *)vurb->priv;
-			priv->urb->status = -ESHUTDOWN;
-			list_del(&vurb->list);
-			usb_hcd_giveback_urb(hcd, priv->urb, priv->urb->status);
-			kfree(priv->sgs);
-			virtio_usb_data_unref(vurb);
+		for (slot = 0; slot < VIRTIO_USB_VP_MAX_PORTS; slot++) {
+			struct virtio_usb_hc_port *port = &vhcd_vp->ports[slot];
+			LIST_HEAD(giveback_list);
+
+			spin_lock_irqsave(&port->lock, flags);
+			list_for_each_entry_safe(
+				vurb, vurb_tmp, &port->pending_urb_list, list) {
+				priv = (struct virtio_usb_hc_priv *)vurb->priv;
+				if (!priv->urb) {
+					list_move_tail(&vurb->list,
+						       &giveback_list);
+					continue;
+				}
+				if (!priv->urb->dev) {
+					usb_hcd_unlink_urb_from_ep(
+						port_vhcd_get(port), priv->urb);
+					priv->urb->hcpriv = NULL;
+					list_move_tail(&vurb->list,
+						       &giveback_list);
+					continue;
+				}
+				hcd = bus_to_hcd(priv->urb->dev->bus);
+				usb_hcd_unlink_urb_from_ep(hcd, priv->urb);
+				priv->urb->hcpriv = NULL;
+				list_move_tail(&vurb->list, &giveback_list);
+			}
+			spin_unlock_irqrestore(&port->lock, flags);
+
+			list_for_each_entry_safe(vurb, vurb_tmp, &giveback_list,
+						 list) {
+				priv = (struct virtio_usb_hc_priv *)vurb->priv;
+				if (!priv->urb || !priv->urb->dev) {
+					list_del(&vurb->list);
+					kfree(priv->sgs);
+					virtio_usb_data_unref(vurb);
+					continue;
+				}
+				hcd = bus_to_hcd(priv->urb->dev->bus);
+				priv->urb->status = -ESHUTDOWN;
+				list_del(&vurb->list);
+				local_bh_disable();
+				usb_hcd_giveback_urb(hcd, priv->urb,
+						     priv->urb->status);
+				local_bh_enable();
+				kfree(priv->sgs);
+				virtio_usb_data_unref(vurb);
+			}
 		}
 	}
 }
 
 /**
- * virtio_usb_hc_evt_notify_cb() - Read all reported events from the
- * event queue nd process them
- * @vqueue: Underlying event virtqueue.
+ * virtio_usb_hc_evt_notify_cb() - Event virtqueue notification callback.
  *
- * This callback function is called upon a vring interrupt request from the
- * device.
+ * Just schedules virtio_usb_hc_evt_work() - the actual event processing
+ * needs process context, since it may end up reading vhc concurrently
+ * with an OTG-triggered virtio_usb_hc_vp_init()/_deinit(), which sleep.
  *
  * Context: Interrupt context.
  */
 static void virtio_usb_hc_evt_notify_cb(struct virtqueue *vqueue)
 {
-	virtio_usb_evt_notify_cb(vqueue, sizeof(struct virtio_usb_dev_event));
+	struct virtio_usb *vusb = vqueue->vdev->priv;
+
+	if (!READ_ONCE(vusb->started))
+		return;
+
+	schedule_work(&vusb->vq_host_evt_work);
 }
 
 /**
- * virtio_usb_host_data_notify_cb() - data virtqueue
- * notification callback
- * @vqueue: Underlying virtqueue.
+ * virtio_usb_hc_evtq_stop_cb() - Stop the host event virtqueue.
  *
- * This callback function is called upon a vring interrupt request from the
- * device.
+ * Do not process host port events during teardown - the vhc they'd
+ * reference may already be gone. Just cancel the (idempotent)
+ * work item and drain the used ring so del_vqs() finds it empty.
+ */
+static void virtio_usb_hc_evtq_stop_cb(struct virtio_usb *vusb,
+				       struct virtio_usb_queue *vq)
+{
+	virtio_usb_evt_drain_stop_cb(vq, &vusb->vq_host_evt_work);
+}
+
+/**
+ * virtio_usb_host_data_notify_cb() - Data virtqueue notification callback.
  *
- * Context: Interrupt context.
+ * The data virtqueue is shared across all host-role VPs; the work item
+ * that drains it lives on struct virtio_usb, not on any specific VP.
  */
 static void virtio_usb_host_data_notify_cb(struct virtqueue *vqueue)
 {
 	struct virtio_usb *vusb = vqueue->vdev->priv;
-	struct virtio_usb_hc *vhcd = vusb->vhcd;
 
-	if (!vhcd)
+	if (!READ_ONCE(vusb->started))
 		return;
 
-	schedule_work(&vhcd->data_rx_work);
+	schedule_work(&vusb->vq_host_data_rx_work);
 }
 
-struct virtio_usb_queue host_vqueues[VIRTIO_USB_VQ_HOST_MAX] = {
+const struct virtio_usb_vq_desc host_vqueues[VIRTIO_USB_VQ_HOST_MAX] = {
 	[VIRTIO_USB_VQ_COMMAND_IDX] = {
 			.callback = virtio_usb_cmd_notify_cb,
 			.name = "virtusb-host-cmd",
@@ -1310,8 +1357,8 @@ struct virtio_usb_queue host_vqueues[VIRTIO_USB_VQ_HOST_MAX] = {
 	[VIRTIO_USB_VQ_EVENT_IDX] = {
 			.callback = virtio_usb_hc_evt_notify_cb,
 			.name = "virtusb-host-evt",
-			.process = virtio_usb_hc_evt_process_cb,
-			.stop = virtio_usb_evtq_stop_cb,
+			.process = NULL,
+			.stop = virtio_usb_hc_evtq_stop_cb,
 			},
 	[VIRTIO_USB_VQ_DATA_IDX] = {
 			.callback = virtio_usb_host_data_notify_cb,

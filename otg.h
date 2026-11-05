@@ -5,6 +5,9 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#ifndef VIRTIO_USB_OTG_H
+#define VIRTIO_USB_OTG_H
+
 #include <linux/usb/role.h>
 #include "controller.h"
 
@@ -19,14 +22,17 @@ struct virtio_usb_port_otg {
 	struct mutex lock;
 	struct usb_role_switch *sw;
 	char *sysfs_name;
+	struct work_struct set_role_work;
+	int port_id;
 };
 
 struct virtio_usb_otg {
 	struct virtio_usb *vusb;
 	struct mutex lock;
-	struct completion completion;
-	struct work_struct set_role_work;
+	struct virtio_usb_queue *oqs[VIRTIO_USB_VQ_OTG_MAX];
 	struct work_struct event_process_work;
 };
 
-extern struct virtio_usb_queue otg_vqueues[VIRTIO_USB_VQ_OTG_MAX];
+extern const struct virtio_usb_vq_desc otg_vqueues[VIRTIO_USB_VQ_OTG_MAX];
+
+#endif /* VIRTIO_USB_OTG_H */

@@ -83,17 +83,21 @@ struct virtio_usb_port_ss_change {
 
 /**
  * struct virtio_usb_hc_port - VirtIO USB host controller port.
- * @vhcd: VirtIO USB host controller device
+ *
+ * One slot in a VP's root hub. Pre-allocated at VP init time and reused
+ * across connect/disconnect cycles — never dynamically freed.
+ *
+ * @vhcd_vp: Per-VP host controller this port belongs to
  * @pending_urb_list: Pending URB list to the port
  * @speed: Speed of current device connected to the port
- * @port_id: Id of the port
+ * @port_id: Slot index within the VP (0..VIRTIO_USB_VP_MAX_PORTS-1)
  * @lock: Spinlock that protects fields shared by interrupt handlers and
  *        hcd operation callback
  * @hs: High speed Port Status and Port Change structure
  * @ss: Super speed Port Status and Port Change structure
  */
 struct virtio_usb_hc_port {
-	struct virtio_usb_hc *vhcd;
+	struct virtio_usb_hc_vp *vhcd_vp;
 	struct list_head pending_urb_list;
 	enum usb_device_speed speed;
 	u32 port_id;
@@ -125,69 +129,75 @@ struct virtio_usb_hc_port {
 };
 
 /**
- * struct virtio_usb_hc - VirtIO USB Host controller (USBHC) device.
- * @vusb: VirtIO usb device
- * @hs: High speed usb_hcd
- * @ss: Super speed usb_hcd
- * @ports: Device ports
- * @nports: Number of ports supported by the device
- * @hcqs: Pointer to host virtqueue wrappers
- * @data_rx_work: Kernel work to handle the data message completion.
- * @lock: Spinlock that protects host state
+ * struct virtio_usb_hc_vp - Per-VP VirtIO USB Host controller.
+ *
+ * One instance per host-role virtual port (physical USB socket).
+ * Pointed to by virtio_usb_port.vhc — NULL for device-role VPs,
+ * mirroring how virtio_usb_port.vudc works for device-role VPs.
+ *
+ * All VIRTIO_USB_VP_MAX_PORTS port structs are pre-allocated at init
+ * time and reused across connect/disconnect cycles.
+ *
+ * @vusb:         VirtIO usb device
+ * @vp_idx:       Index of this VP in vusb->vports[]
+ * @hs:           High speed usb_hcd for this VP
+ * @ss:           Super speed usb_hcd for this VP
+ * @ports:        Pre-allocated port state array, one entry per slot
+ * @hcqs:         Host virtqueue wrappers, indexed by VIRTIO_USB_VQ_*_IDX
+ *                (shared across VPs)
+ * @lock:         Spinlock protecting HC state for this VP
  */
-struct virtio_usb_hc {
+struct virtio_usb_hc_vp {
 	struct virtio_usb *vusb;
+	unsigned int vp_idx;
 	struct usb_hcd *hs;
 	struct usb_hcd *ss;
-	struct virtio_usb_hc_port *ports;
-	unsigned int nports;
-	struct virtio_usb_queue **hcqs;
-	struct work_struct data_rx_work;
+	struct virtio_usb_hc_port ports[VIRTIO_USB_VP_MAX_PORTS];
+	struct virtio_usb_queue *hcqs[VIRTIO_USB_VQ_HOST_MAX];
 	spinlock_t lock;
 };
 
-extern struct virtio_usb_queue host_vqueues[VIRTIO_USB_VQ_HOST_MAX];
+extern const struct virtio_usb_vq_desc host_vqueues[VIRTIO_USB_VQ_HOST_MAX];
 
 /**
- * vhcd_get() - Get pointer to VirtIO USB host controller device stored
- * as hcd_priv of usb_hcd.
+ * vhcd_get() - Get pointer to per-VP host controller stored in hcd_priv.
  * @hcd: usb_hcd
- *
- * Context: Any context.
- * Return: Pointer to VirtIO USB host controller device
  */
-static inline struct virtio_usb_hc *vhcd_get(struct usb_hcd *hcd)
+static inline struct virtio_usb_hc_vp *vhcd_get(struct usb_hcd *hcd)
 {
 	return ((void **)hcd->hcd_priv)[0];
 }
 
 /**
- * vhcd_set() - Set pointer to VirtIO USB host controller device in
- * hcd_priv of usb_hcd.
+ * vhcd_set() - Store per-VP host controller pointer in hcd_priv.
  * @hcd: usb_hcd
- * @vhcd: VirtIO usb host controller device
- *
- * Context: Any context.
+ * @vhcd_vp: per-VP host controller
  */
-static inline void vhcd_set(struct usb_hcd *hcd, struct virtio_usb_hc *vhcd)
+static inline void vhcd_set(struct usb_hcd *hcd,
+			    struct virtio_usb_hc_vp *vhcd_vp)
 {
-	((void **)hcd->hcd_priv)[0] = vhcd;
+	((void **)hcd->hcd_priv)[0] = vhcd_vp;
 }
 
 /**
- * port_vhcd_get() - Get usb_hcd corresponding to the port
+ * port_vhcd_get() - Get the usb_hcd that owns this port's speed.
  * @port: VirtIO usb host controller port
  *
- * Context: Any context.
- * Return: Pointer to usb_hcd
+ * Returns the SS hcd for SuperSpeed and SuperSpeed+ devices,
+ * HS hcd for everything else.
  */
 static inline struct usb_hcd *port_vhcd_get(struct virtio_usb_hc_port *port)
 {
-	return port->speed == USB_SPEED_SUPER ? port->vhcd->ss : port->vhcd->hs;
+	return (port->speed == USB_SPEED_SUPER ||
+		port->speed == USB_SPEED_SUPER_PLUS) ?
+		       port->vhcd_vp->ss :
+		       port->vhcd_vp->hs;
 }
 
-int virtio_usb_hc_init(struct virtio_usb *vusb,
-		       struct virtio_usb_queue **queues);
-int virtio_usb_hc_deinit(struct virtio_usb *vusb);
+int virtio_usb_hc_vp_init(struct virtio_usb *vusb, unsigned int vp_idx);
+int virtio_usb_hc_vp_deinit(struct virtio_usb *vusb, unsigned int vp_idx);
+int virtio_usb_hc_event_populate(struct virtio_usb *vusb);
+void virtio_usb_hc_rx_work(struct work_struct *work);
+void virtio_usb_hc_evt_work(struct work_struct *work);
 
 #endif

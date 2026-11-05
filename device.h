@@ -10,6 +10,8 @@
 
 #include <linux/usb.h>
 #include <linux/list.h>
+#include <linux/platform_device.h>
+#include <linux/wait.h>
 #include <uapi/linux/usb/ch11.h>
 #include <uapi/linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -72,25 +74,26 @@ struct virtio_usb_ep {
  * @driver: Pointer to the usb gadget  driver structure
  * @veps: Virtual endpoints
  * @neps: Number of virtual endpoints
- * @queues: Pointer to device virtqueue wrappers
- * @data_rx_work: Kernel work to handle the data message completion.
- * @event_process_work: Kernel work to device events.
+ * @dcqs: Device virtqueue wrappers, indexed by VIRTIO_USB_VQ_*_IDX.
  * @vusb: VirtIO usb device
  * @registered: Flag indicating registration status to the UDC core.
  * @pullup:  Software-controlled connect/disconnect status USB host.
  * @lock: Spinlock that protects device state
+ * @ep0_idle: Wait queue for SETUP serialization while ep0 has an in-flight req
  */
 struct virtio_usb_dc {
+	struct platform_device *pdev;
 	u16 port; // Device id
 	struct usb_gadget gadget;
 	struct usb_gadget_driver *driver;
 	struct virtio_usb_ep *veps;
 	u32 neps;
-	struct virtio_usb_queue **queues;
+	struct virtio_usb_queue *dcqs[VIRTIO_USB_VQ_DEV_MAX];
 	struct virtio_usb *vusb;
 	unsigned registered : 1;
 	unsigned pullup : 1;
 	spinlock_t lock;
+	wait_queue_head_t ep0_idle;
 	/* Workqueue for EP enable/disable/cancel commands */
 	struct workqueue_struct *ep_cmd_wq;
 	struct workqueue_struct *dc_cmd_wq;
@@ -102,10 +105,9 @@ struct virtio_usb_dc {
 	bool cur_self_pwr;
 };
 
-extern struct virtio_usb_queue dev_vqueues[VIRTIO_USB_VQ_DEV_MAX];
+extern const struct virtio_usb_vq_desc dev_vqueues[VIRTIO_USB_VQ_DEV_MAX];
 
-int virtio_usb_dc_init(struct virtio_usb *vusb,
-		       struct virtio_usb_queue **queues, int port_id);
+int virtio_usb_dc_init(struct virtio_usb *vusb, int port_id);
 int virtio_usb_dc_deinit(struct virtio_usb *vusb);
 void virtio_usb_dc_event_work(struct work_struct *work);
 void virtio_usb_dc_data_work(struct work_struct *work);

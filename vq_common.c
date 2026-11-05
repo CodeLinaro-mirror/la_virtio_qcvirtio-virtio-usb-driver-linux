@@ -67,6 +67,9 @@ int virtio_error_to_usb(unsigned int error)
 	case VIRTIO_USB_S_ERR_ISO_BIG:
 		status = -EFBIG;
 		break;
+	case VIRTIO_USB_S_ERR_MSG_SIZE:
+		status = -EMSGSIZE;
+		break;
 	case VIRTIO_USB_S_ERR_INTERNAL:
 	default:
 		status = -EPROTO;
@@ -176,7 +179,7 @@ void virtio_usb_cmd_ref(struct virtio_usb_cmd *cmd)
  */
 void virtio_usb_cmd_unref(struct virtio_usb_cmd *cmd)
 {
-	virtio_usb_msg_ref((struct virtio_usb_msg_common *)cmd);
+	virtio_usb_msg_unref((struct virtio_usb_msg_common *)cmd);
 }
 
 /**
@@ -376,7 +379,6 @@ struct virtio_usb_event *virtio_usb_events_alloc(struct virtio_usb *vusb,
 		sg_init_one(&event->sg_event, (void *)event + sizeof(*event),
 			    evt_size);
 		event->vusb = vusb;
-		event = (void *)event + (sizeof(*event) + evt_size);
 	}
 	return events;
 }
@@ -402,6 +404,10 @@ int virtio_usb_events_populate(struct virtio_usb_event *events)
 		if (rc)
 			return rc;
 	}
+	/* Notify the backend that event buffers are available so it can
+	 * deliver any pending PORT_CONNECTED events immediately.
+	 */
+	virtqueue_notify(events[0].queue->vqueue);
 	return rc;
 }
 
@@ -592,7 +598,7 @@ on_exit:
 void virtio_usb_cmd_notify_cb(struct virtqueue *vqueue)
 {
 	struct virtio_usb *vusb = vqueue->vdev->priv;
-	struct virtio_usb_queue *vq = vusb->vqueues[vqueue->index];
+	struct virtio_usb_queue *vq = &vusb->vqueues[vqueue->index];
 	unsigned long flags;
 	u32 length;
 	void *buf;
@@ -606,37 +612,6 @@ void virtio_usb_cmd_notify_cb(struct virtqueue *vqueue)
 			break;
 	} while (!virtqueue_enable_cb(vqueue));
 	spin_unlock_irqrestore(&vq->lock, flags);
-}
-
-/**
- * virtio_usb_evt_notify_cb() - Read all reported events from the event queue
- * and process them
- * @vqueue: Underlying event virtqueue.
- * @evt_size: Size of the event.
- *
- * This callback function is called upon a vring interrupt request from the
- * device.
- *
- * Context: Interrupt context.
- */
-void virtio_usb_evt_notify_cb(struct virtqueue *vqueue, size_t evt_size)
-{
-	struct virtio_usb *vusb = vqueue->vdev->priv;
-	struct virtio_usb_queue *evtq = vusb->vqueues[vqueue->index];
-	struct virtio_usb_event *event;
-	unsigned long flags;
-	u32 length;
-
-	spin_lock_irqsave(&evtq->lock, flags);
-	do {
-		virtqueue_disable_cb(vqueue);
-		while ((event = virtqueue_get_buf(vqueue, &length))) {
-			evtq->process(vusb, event);
-		}
-		if (unlikely(virtqueue_is_broken(vqueue)))
-			break;
-	} while (!virtqueue_enable_cb(vqueue));
-	spin_unlock_irqrestore(&evtq->lock, flags);
 }
 
 /**
@@ -680,29 +655,6 @@ void virtio_usb_cmdq_stop_cb(struct virtio_usb *vusb,
 }
 
 /**
- * virtio_usb_evtq_stop_cb() - Stops the event virtqueue.
- * @vusb: VirtIO usb device.
- * @eventq: The event virtqueue to be stopped.
- *
- * Context: Any context.
- */
-void virtio_usb_evtq_stop_cb(struct virtio_usb *vusb,
-			     struct virtio_usb_queue *eventq)
-{
-	struct virtio_usb_event *event;
-	unsigned long flags;
-	u32 length;
-
-	if (eventq->vqueue) {
-		spin_lock_irqsave(&eventq->lock, flags);
-		virtqueue_disable_cb(eventq->vqueue);
-		while ((event = virtqueue_get_buf(eventq->vqueue, &length)))
-			eventq->process(vusb, event);
-		spin_unlock_irqrestore(&eventq->lock, flags);
-	}
-}
-
-/**
  * virtio_usb_dataq_stop_cb() - Stops the data virtqueue
  * @vusb: VirtIO usb device.
  * @dataq: The data virtqueue to be stopped.
@@ -717,4 +669,72 @@ void virtio_usb_dataq_stop_cb(struct virtio_usb *vusb,
 		virtqueue_disable_cb(dataq->vqueue);
 		spin_unlock_irq(&dataq->lock);
 	}
+}
+
+/**
+ * virtio_usb_evt_work() - Generic event queue receive worker.
+ * @evtq: The event virtqueue to drain.
+ * @process_one: Callback invoked for each dequeued event, with the
+ *               queue's own lock released (the callback is free to
+ *               sleep / send further virtio commands).
+ *
+ * Common drain loop shared by every role's own event queue: dequeue
+ * completed event buffers, hand each one to @process_one, then
+ * immediately re-arm and resend it via virtio_usb_event_send() so the
+ * backend always has a full set of event buffers available.
+ *
+ * Context: Process context.
+ */
+void virtio_usb_evt_work(struct virtio_usb_queue *evtq,
+			 void (*process_one)(struct virtio_usb_event *event))
+{
+	u32 length;
+	struct virtio_usb_event *event;
+
+	spin_lock(&evtq->lock);
+	do {
+		while ((event = virtqueue_get_buf(evtq->vqueue, &length))) {
+			spin_unlock(&evtq->lock);
+			process_one(event);
+			spin_lock(&evtq->lock);
+			virtio_usb_event_send(event);
+		}
+		if (unlikely(virtqueue_is_broken(evtq->vqueue)))
+			break;
+	} while (!virtqueue_enable_cb(evtq->vqueue));
+	spin_unlock(&evtq->lock);
+}
+
+/**
+ * virtio_usb_evt_drain_stop_cb() - Generic event queue stop callback.
+ * @vq: The event virtqueue to stop.
+ * @work: The work item that drains @vq via virtio_usb_evt_work(), to
+ *        be cancelled before draining (may be NULL if the caller has
+ *        already cancelled it, or must defer cancellation itself).
+ *
+ * Do not process events during teardown - whatever state process_one()
+ * would touch may already be partially torn down (probe failure) or
+ * gone (remove path). Just drain the used ring without processing, so
+ * virtio core's del_vqs() finds it empty.
+ *
+ * Context: Any context that permits to sleep (if @work is non-NULL).
+ */
+void virtio_usb_evt_drain_stop_cb(struct virtio_usb_queue *vq,
+				  struct work_struct *work)
+{
+	unsigned long flags;
+	u32 length;
+	void *buf;
+
+	if (!vq->vqueue)
+		return;
+
+	if (work)
+		cancel_work_sync(work);
+
+	spin_lock_irqsave(&vq->lock, flags);
+	virtqueue_disable_cb(vq->vqueue);
+	while ((buf = virtqueue_get_buf(vq->vqueue, &length)))
+		;
+	spin_unlock_irqrestore(&vq->lock, flags);
 }

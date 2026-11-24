@@ -14,6 +14,14 @@
 
 #include "include/uapi/linux/virtio_usb.h"
 
+/* Forward declaration - full definition in host.h */
+struct virtio_usb_hc_vp;
+/* Forward declaration - full definition in device.h */
+struct virtio_usb_dc;
+/* Forward declaration - full definition in otg.h */
+struct virtio_usb_otg;
+struct virtio_usb_port_otg;
+
 #define VIRTIO_USB_VQ_COMMAND_IDX 0
 #define VIRTIO_USB_VQ_EVENT_IDX 1
 #define VIRTIO_USB_VQ_DATA_IDX 2
@@ -22,13 +30,27 @@
 #define VIRTIO_USB_VQ_DEV_MAX 3
 #define VIRTIO_USB_VQ_OTG_MAX 2
 
+/**
+ * struct virtio_usb_port - Per-virtual-port state.
+ * @vusb: VirtIO usb device this port belongs to.
+ * @is_otg: True if this port supports dynamic role switching.
+ * @role: Role of this port (VIRTIO_USB_ROLE_HOST or _DEVICE).
+ * @vhc: Host controller - non-NULL when role is HOST.
+ * @vudc: Device controller - non-NULL when role is DEVICE.
+ * @otg: Per-port OTG role-switching state - non-NULL when is_otg.
+ */
 struct virtio_usb_port {
 	struct virtio_usb *vusb;
 	bool is_otg;
-	/*! Role (VIRTIO_USB_ROLE_[HOST|DEVICE]) */
 	unsigned int role;
-
-	/*! Device controller */
+	/*! Protects vhc against concurrent OTG-triggered init/deinit while
+	 * the host event-processing worker is reading it. Only needs to
+	 * guard the pointer itself: virtio_usb_hc_vp_init()/_deinit()'s
+	 * sleeping work (devm_kzalloc(), usb_add_hcd(), usb_remove_hcd())
+	 * happens outside this lock.
+	 */
+	spinlock_t vhc_lock;
+	struct virtio_usb_hc_vp *vhc;
 	struct virtio_usb_dc *vudc;
 	struct virtio_usb_port_otg *otg;
 };
@@ -36,26 +58,52 @@ struct virtio_usb_port {
 /**
  * struct virtio_usb - VirtIO USB device.
  * @vdev: Underlying virtio device
- * @vqueues: Pointer to virtqueue wrappers.
- * @vhcd: Pointer to virtio usb host controller device
- * @vports: Pointer to the array of virtio_usb_port structures.
+ * @vqueues: Array of virtqueue wrappers.
+ * @vports: Array of per-port structures, one entry per virtual port.
  * @nports: number of supported ports
  * @nvqs: number of virtqueues for the device
  * @host_role: flag indicating support for host role
  * @device_role: flag indicating support for device role
+ * @host_vq_base: index into vqueues[] where the HOST_COMMAND/EVENT/DATA
+ *                triplet starts, or -1 if this instance has no host-role
+ *                VP (in which case those queues do not exist on the wire
+ *                and must not be negotiated).
+ * @dev_vq_base: index into vqueues[] where the DEV_COMMAND/EVENT/DATA
+ *               triplet starts, or -1 if this instance has no
+ *               device-role VP.
+ * @otg_vq_base: index into vqueues[] where the OTG_COMMAND/EVENT pair
+ *               starts, or -1 if this instance has neither a host-role
+ *               nor a device-role VP. Used to query each port's role via
+ *               otg_get_role() below, since with both host_role and
+ *               device_role negotiated a port's own role is otherwise
+ *               ambiguous.
  * @switch_role: flag indicating support for dynamically switching roles
+ * @started: True once probe() has finished bringing up every VP - guards
+ *           notify callbacks against running before setup is complete.
+ * @vq_host_data_rx_work: Kernel work draining the host data queue, shared
+ *                        across every host-role VP.
+ * @vq_host_evt_work: Kernel work draining the host event queue, shared
+ *                     across every host-role VP.
+ * @vq_dev_data_rx_work: Kernel work draining the device data queue, shared
+ *                       across every device-role port.
+ * @vq_dev_event_work: Kernel work draining the device event queue, shared
+ *                      across every device-role port.
  */
 struct virtio_usb {
 	struct virtio_device *vdev;
-	struct virtio_usb_queue **vqueues;
-	struct virtio_usb_hc *vhcd;
+	struct virtio_usb_queue *vqueues;
 	struct virtio_usb_port *vports;
 	u32 nports;
 	u32 nvqs;
-	bool started;
 	bool host_role;
 	bool device_role;
+	int host_vq_base;
+	int dev_vq_base;
+	int otg_vq_base;
 	bool switch_role;
+	bool started;
+	struct work_struct vq_host_data_rx_work;
+	struct work_struct vq_host_evt_work;
 	struct work_struct vq_dev_data_rx_work;
 	struct work_struct vq_dev_event_work;
 	struct virtio_usb_otg *otg;
@@ -64,7 +112,7 @@ struct virtio_usb {
 /**
  * struct virtio_usb_queue - Virtqueue wrapper structure.
  * @name: Name of the virtqueue.
- * @callback: Virtqueue notification callback function.
+ * @callback: Used to synchronize access to a virtqueue.
  * @vqueue: Underlying virtqueue.
  * @lock: Used to synchronize access to a virtqueue.
  * @process: queue process callback function
@@ -75,6 +123,25 @@ struct virtio_usb_queue {
 	vq_callback_t *callback;
 	struct virtqueue *vqueue;
 	spinlock_t lock;
+	void (*process)(struct virtio_usb *vusb, void *buf);
+	void (*stop)(struct virtio_usb *vusb, struct virtio_usb_queue *vq);
+};
+
+/**
+ * struct virtio_usb_vq_desc - Read-only virtqueue template.
+ * @name: Name of the virtqueue.
+ * @callback: Virtqueue notification callback function.
+ * @process: queue process callback function.
+ * @stop: queue stop callback function.
+ *
+ * Immutable per-role virtqueue description, copied into a fresh
+ * per-instance struct virtio_usb_queue during probe() instead of being
+ * shared directly - so that multiple probed virtio_usb instances never
+ * alias the same struct virtqueue.
+ */
+struct virtio_usb_vq_desc {
+	const char *name;
+	vq_callback_t *callback;
 	void (*process)(struct virtio_usb *vusb, void *buf);
 	void (*stop)(struct virtio_usb *vusb, struct virtio_usb_queue *vq);
 };

@@ -96,11 +96,6 @@ static inline int virtio_usb_cmd_send_async(struct virtio_usb *vusb,
 	return virtio_usb_cmd_send(vusb, cmd, out_sgs, in_sgs, true);
 }
 
-int virtio_usb_event_populate(struct virtio_usb *vusb,
-			      struct virtio_usb_queue *vq, size_t evt_size);
-int virtio_usb_event_send_one(void *event, struct virtio_usb_queue *vq,
-			      size_t evt_size);
-
 /**
  * struct virtio_usb_data - Data message.
  * @msg: Common message
@@ -128,14 +123,10 @@ int virtio_usb_data_send(struct virtio_usb *vusb, struct virtio_usb_data *data,
 			 struct scatterlist *in_sgs);
 
 void virtio_usb_cmd_notify_cb(struct virtqueue *vqueue);
-void virtio_usb_evt_notify_cb(struct virtqueue *vqueue, size_t evt_size);
 
 void virtio_usb_cmd_process_cb(struct virtio_usb *vusb, void *value);
-void virtio_usb_data_process_cb(struct virtio_usb *vusb, void *value);
 
 void virtio_usb_cmdq_stop_cb(struct virtio_usb *vusb,
-			     struct virtio_usb_queue *vq);
-void virtio_usb_evtq_stop_cb(struct virtio_usb *vusb,
 			     struct virtio_usb_queue *vq);
 void virtio_usb_dataq_stop_cb(struct virtio_usb *vusb,
 			      struct virtio_usb_queue *vq);
@@ -163,5 +154,10 @@ int virtio_usb_events_populate(struct virtio_usb_event *events);
 int virtio_usb_event_send(struct virtio_usb_event *event);
 void *virtio_usb_event_buf(struct virtio_usb_event *event);
 int virtio_error_to_usb(unsigned int error);
+
+void virtio_usb_evt_work(struct virtio_usb_queue *evtq,
+			 void (*process_one)(struct virtio_usb_event *event));
+void virtio_usb_evt_drain_stop_cb(struct virtio_usb_queue *vq,
+				  struct work_struct *work);
 
 #endif /* VIRTIO_USB_COMMON_H */
